@@ -23,6 +23,7 @@
 #include <cmath>
 
 #include "search.h"
+#include "searchparams.h"
 #include "types.h"
 #include "ucioption.h"
 
@@ -102,12 +103,12 @@ void TimeManagement::init(Search::LimitsType& limits,
     const TimePoint scaledTime  = std::max(TimePoint(1), limits.time[us] / scaleFactor);
 
     // Maximum move horizon
-    int mtg = limits.movestogo ? std::min(limits.movestogo, 50) : 50;
+    int mtg = limits.movestogo ? std::min(limits.movestogo, 50) : SearchParams::TmMtg;
 
     // If less than one second, gradually reduce mtg.
     // In cyclic time controls we keep the actual movestogo as horizon.
     if (scaledTime < 1000 && limits.movestogo == 0)
-        mtg = int(scaledTime * 0.05);
+        mtg = int(scaledTime * SearchParams::TmMtg / 1000);
 
     // Make sure timeLeft is > 0 since we may use it as a divisor
     TimePoint timeLeft = std::max(TimePoint(1), limits.time[us] + limits.inc[us] * (mtg - 1)
@@ -155,11 +156,18 @@ void TimeManagement::init(Search::LimitsType& limits,
         optScale *= 1 + 0.9 * std::min(timeAdvantage, 0.0);
     }
 
+    // Duck chess games are much longer than chess games (often more than 100
+    // moves after the opening), so use only half of Stockfish's optimum time.
+    optScale *= SearchParams::TmOptScale / 1000.0;
+
+    maxScale *= SearchParams::TmMaxScale / 1000.0;
+
     // Limit the maximum possible time for this move
-    optimumTime = TimePoint(std::max(1.0, optScale * timeLeft));
-    maximumTime =
-      TimePoint(std::max(double(optimumTime), std::min(0.8097 * limits.time[us] - moveOverhead,
-                                                       maxScale * optimumTime)));
+    optimumTime          = TimePoint(std::max(1.0, optScale * timeLeft));
+    const double maxFrac = SearchParams::TmMaxFrac / 10000.0;
+    const double maxLimit =
+      std::min(maxFrac * limits.time[us] - moveOverhead, maxScale * optimumTime);
+    maximumTime = TimePoint(std::max(double(optimumTime), maxLimit));
 
     if (options["Ponder"])
         optimumTime += optimumTime / 4;

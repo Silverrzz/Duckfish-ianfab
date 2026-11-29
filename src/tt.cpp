@@ -29,23 +29,21 @@
 #include "bitboard.h"
 #include "memory.h"
 #include "misc.h"
-#include "syzygy/tbprobe.h"
 #include "thread.h"
 
 namespace Stockfish {
 
 
-// TTEntry struct is the 8 bytes transposition table entry, defined as:
+// TTEntry struct is the 12 bytes transposition table entry, defined as:
 //
+// key        16 bit
 // depth       8 bit
 // pv node     1 bit
 // bound type  2 bit
 // generation  5 bit
-// move       16 bit
+// move       32 bit (duck chess moves need 22 bits)
 // value      16 bit
 // evaluation 16 bit
-//
-// The 21-bit keys are packed separately in Cluster::keys.
 //
 // We use `bool(depth8)` as the cheap internal occupancy check, corresponding
 // to `depth == DEPTH_NONE` externally, so we offset the internal depth by DEPTH_NONE.
@@ -64,7 +62,7 @@ struct TTEntry {
     // Extract data from the TT entry. We have to convert TT internal bitfields
     // to external types.
     TTData read() const {
-        return TTData{Move(move16),
+        return TTData{Move(u32(move16) | (u32(moveHi16) << 16)),
                       Value(value16),
                       Value(eval16),
                       Depth(DEPTH_NONE + depth8),
@@ -82,12 +80,21 @@ struct TTEntry {
     friend class TranspositionTable;
     friend struct TTWriter;
 
-    RelaxedAtomic<u8>   depth8;
-    RelaxedAtomic<u8>   genBound8;
-    RelaxedAtomic<Move> move16;
-    RelaxedAtomic<i16>  value16;
-    RelaxedAtomic<i16>  eval16;
+    void save_move(Move m) {
+        move16   = u16(m.raw());
+        moveHi16 = u16(m.raw() >> 16);
+    }
+
+    RelaxedAtomic<u16> key16;
+    RelaxedAtomic<u8>  depth8;
+    RelaxedAtomic<u8>  genBound8;
+    RelaxedAtomic<u16> move16;
+    RelaxedAtomic<u16> moveHi16;
+    RelaxedAtomic<i16> value16;
+    RelaxedAtomic<i16> eval16;
 };
+
+static_assert(sizeof(TTEntry) == 12, "Unexpected TTEntry size");
 
 // A TranspositionTable is an array of Cluster, of size clusterCount. Each
 // cluster consists of ClusterSize number of TTEntry. Each non-empty TTEntry
@@ -95,18 +102,14 @@ struct TTEntry {
 // divide the size of a cache line for best performance, as the cacheline is
 // prefetched when possible.
 
-static constexpr int ClusterSize = 3;
-static constexpr int KeyBits     = 21;
-static constexpr u64 KeyMask     = (1ULL << KeyBits) - 1;
+static constexpr int ClusterSize = 5;
 
 struct Cluster {
-    // keys contains the low 21 bits of the Zobrist keys of the 3 TT entries in this cluster,
-    // packed together into 63 bits of an u64
-    RelaxedAtomic<u64> keys;
-    TTEntry            entry[ClusterSize];
+    TTEntry entry[ClusterSize];
+    char    padding[4];  // Pad to 64 bytes
 };
 
-static_assert(sizeof(Cluster) == 32, "Suboptimal Cluster size");
+static_assert(sizeof(Cluster) == 64, "Suboptimal Cluster size");
 
 // Populates the TTEntry and its key with a new node's data, possibly overwriting
 // an old position. The update is non-atomic and can be racy. We convert external
@@ -114,14 +117,12 @@ static_assert(sizeof(Cluster) == 32, "Suboptimal Cluster size");
 void TTWriter::write(
   Key k, Value v, bool pv, Bound b, Depth d, Move m, Value ev, u8 curr_generation) {
 
-    const int shift   = KeyBits * index;
-    const u64 keys    = cluster->keys;
-    const u64 keyDiff = ((keys >> shift) ^ k) & KeyMask;
-    auto&     entry   = cluster->entry[index];
+    auto&      entry   = cluster->entry[index];
+    const bool keyDiff = u16(k) != entry.key16;
 
     // Preserve the old ttmove if we don't have a new one
     if (m || keyDiff)
-        entry.move16 = m;
+        entry.save_move(m);
 
     // Overwrite less valuable entries (cheapest checks first)
     if (b == BOUND_EXACT || keyDiff || d - DEPTH_NONE + 2 * pv > entry.depth8 - 4
@@ -131,7 +132,7 @@ void TTWriter::write(
         assert(d - DEPTH_NONE < 256);
         assert(curr_generation <= GENERATION_MASK);  // TT::new_search() plays nice
 
-        cluster->keys   = keys ^ (keyDiff << shift);
+        entry.key16     = u16(k);
         entry.depth8    = u8(d - DEPTH_NONE);
         entry.genBound8 = u8(curr_generation | b << BOUND_SHIFT | u8(pv) << PV_SHIFT);
         entry.value16   = i16(v);
@@ -267,25 +268,13 @@ std::tuple<bool, TTData, TTWriter> TranspositionTable::probe(const Key key) cons
 
     Cluster* const cluster = get_cluster(key);
     auto&          tte     = cluster->entry;
-    const u64      key21   = key & KeyMask;  // Use the low 21 bits as key inside the cluster
+    const u16      key16   = u16(key);  // Use the low 16 bits as key inside the cluster
 
-    constexpr u64 KeyLsb  = 1ULL | (1ULL << KeyBits) | (1ULL << 2 * KeyBits);
-    constexpr u64 KeyMsb  = KeyLsb << (KeyBits - 1);
-    const u64     keys    = cluster->keys;
-    const u64     keyXors = keys ^ (KeyLsb * key21);
-    // This bit twiddling trick will produce a one in the last (=most significant) bit of
-    // the first 21bit block matching key21. The bits before that first matching block will
-    // be all zeros, but after the first matching block there could be garbage.
-    const u64 matches = (keyXors - KeyLsb) & ~keyXors & KeyMsb;
-
-    if (matches)
-    {
-        static_assert(KeyBits == 21, "Index computation below assumes KeyBits == 21");
-        const int i = (int(lsb(matches)) >> 4) - 1;
-        // This gap is the main place for read races.
-        // After `read()` completes that copy is final, but may be self-inconsistent.
-        return {tte[i].is_occupied(), tte[i].read(), TTWriter(cluster, i)};
-    }
+    for (int i = 0; i < ClusterSize; ++i)
+        if (tte[i].key16 == key16)
+            // This gap is the main place for read races.
+            // After `read()` completes that copy is final, but may be self-inconsistent.
+            return {tte[i].is_occupied(), tte[i].read(), TTWriter(cluster, i)};
 
     // Find an entry to be replaced according to the replacement strategy
     int replace      = 0;

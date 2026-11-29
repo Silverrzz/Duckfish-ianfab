@@ -32,12 +32,9 @@
 
 #include "misc.h"
 #include "history.h"
-#include "nnue/network.h"
-#include "nnue/nnue_misc.h"
 #include "numa.h"
 #include "position.h"
 #include "search.h"
-#include "syzygy/tbprobe.h"  // for Stockfish::Depth
 #include "thread.h"
 #include "tt.h"
 #include "types.h"
@@ -76,6 +73,13 @@ class Engine {
     // set a new position, moves are in UCI format
     std::optional<PositionSetError> set_position(const std::string&              fen,
                                                  const std::vector<std::string>& moves);
+    // set a new position from already parsed (legal) moves
+    std::optional<PositionSetError> set_position(const std::string&       fen,
+                                                 const std::vector<Move>& moves);
+    // best move and its score (internal units) of the last finished search
+    std::pair<Move, Value> best_root_move() const;
+    // the worker of the main thread (for data generation tools)
+    const Search::Worker& main_worker() const;
 
     // modifiers
 
@@ -90,14 +94,6 @@ class Engine {
     void set_on_iter(std::function<void(const InfoIter&)>&&);
     void set_on_bestmove(std::function<void(std::string_view, std::string_view)>&&);
     void set_on_start(std::function<void()>&&);
-    void set_on_verify_network(std::function<void(std::string_view)>&&);
-
-    // network related
-
-    void                                 verify_network() const;
-    std::unique_ptr<Eval::NNUE::Network> get_default_network();
-    void                                 load_network(const std::filesystem::path& file);
-    void save_network(const std::optional<std::filesystem::path>& file);
 
     // utility functions
 
@@ -125,15 +121,12 @@ class Engine {
     Position     pos;
     StateListPtr states;
 
-    OptionsMap                                        options;
-    ThreadPool                                        threads;
-    TranspositionTable                                tt;
-    Eval::NNUE::EvalFile                              networkFile;
-    LazyNumaReplicatedSystemWide<Eval::NNUE::Network> network;
+    OptionsMap         options;
+    ThreadPool         threads;
+    TranspositionTable tt;
 
-    Search::SearchManager::UpdateContext  updateContext;
-    std::function<void(std::string_view)> onVerifyNetwork;
-    std::map<NumaIndex, SharedHistories>  sharedHists;
+    Search::SearchManager::UpdateContext updateContext;
+    std::map<NumaIndex, SharedHistories> sharedHists;
 };
 
 }  // namespace Stockfish

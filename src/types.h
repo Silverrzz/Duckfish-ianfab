@@ -109,8 +109,22 @@ constexpr bool Is64Bit = false;
 using Key      = u64;
 using Bitboard = u64;
 
-constexpr int MAX_MOVES = 256;
-constexpr int MAX_PLY   = 246;
+// A duck chess move consists of a regular piece move followed by placing the
+// duck on an empty square. MAX_PIECE_MOVES bounds the number of piece moves,
+// MAX_MOVES bounds the number of combined (piece move, duck square) moves.
+constexpr int MAX_PIECE_MOVES = 256;
+constexpr int MAX_MOVES       = MAX_PIECE_MOVES * 64;
+constexpr int MAX_PLY         = 246;
+
+// Attack on the king of the side to move (no formal check in duck chess):
+// a SOFT_CHECK can be parried by placing the duck on the attack line, a
+// HARD_CHECK cannot (contact or non-slider attack, two attackers, or the only
+// blocking square is the current duck square, which has to be vacated).
+enum CheckLevel : i8 {
+    NO_CHECK,
+    SOFT_CHECK,
+    HARD_CHECK
+};
 
 enum Color : u8 {
     WHITE,
@@ -294,67 +308,6 @@ enum Rank : u8 {
     RANK_NB
 };
 
-// Keep track of what a move changes on the board (used by NNUE)
-struct DirtyPiece {
-    Piece  pc;        // this is never allowed to be NO_PIECE
-    Square from, to;  // to should be SQ_NONE for promotions
-
-    // if {add,remove}_sq is SQ_NONE, {add,remove}_pc is allowed to be
-    // uninitialized
-    // castling uses add_sq and remove_sq to remove and add the rook
-    Square remove_sq, add_sq;
-    Piece  remove_pc, add_pc;
-};
-
-// Keep track of what threats change on the board (used by NNUE)
-struct DirtyThreat {
-    static constexpr int PcSqOffset         = 0;
-    static constexpr int ThreatenedSqOffset = 8;
-    static constexpr int ThreatenedPcOffset = 16;
-    static constexpr int PcOffset           = 20;
-
-    DirtyThreat() { /* don't initialize data */ }
-    DirtyThreat(u32 raw) :
-        data(raw) {}
-    DirtyThreat(Piece pc, Piece threatened_pc, Square pc_sq, Square threatened_sq, bool add) :
-        data((u32(add) << 31) | (pc << PcOffset) | (threatened_pc << ThreatenedPcOffset)
-             | (threatened_sq << ThreatenedSqOffset) | (pc_sq << PcSqOffset)) {}
-
-    Piece  pc() const { return static_cast<Piece>(data >> PcOffset & 0xf); }
-    Piece  threatened_pc() const { return static_cast<Piece>(data >> ThreatenedPcOffset & 0xf); }
-    Square threatened_sq() const { return static_cast<Square>(data >> ThreatenedSqOffset & 0xff); }
-    Square pc_sq() const { return static_cast<Square>(data >> PcSqOffset & 0xff); }
-    bool   add() const { return data >> 31; }
-    u32    raw() const { return data; }
-
-   private:
-    u32 data;
-};
-
-// A piece can be involved in at most 8 outgoing attacks and 16 incoming attacks.
-// Moving a piece also can reveal at most 8 discovered attacks.
-// This implies that a non-castling move can change at most (8 + 16) * 3 + 8 = 80 features.
-// By similar logic, a castling move can change at most (5 + 1 + 3 + 9) * 2 = 36 features.
-// Thus, 80 should work as an upper bound. Finally, 16 entries are added to accommodate
-// unmasked vector stores near the end of the list.
-
-using DirtyThreatList = ValueList<DirtyThreat, 96>;
-
-struct DirtyThreats {
-    DirtyThreatList list;
-};
-
-struct DirtyPawnPairs {
-    Bitboard before[COLOR_NB];
-    Bitboard after[COLOR_NB];
-};
-
-struct Dirties {
-    DirtyPiece     dirtyPiece;
-    DirtyThreats   dirtyThreats;
-    DirtyPawnPairs dirtyPawnPairs;
-};
-
     #define ENABLE_INCR_OPERATORS_ON(T) \
         constexpr T& operator++(T& d) { return d = T(int(d) + 1); } \
         constexpr T& operator--(T& d) { return d = T(int(d) - 1); }
@@ -421,20 +374,25 @@ constexpr Direction pawn_push(Color c) { return c == WHITE ? NORTH : SOUTH; }
 constexpr Key make_key(u64 seed) { return seed * 6364136223846793005ULL + 1442695040888963407ULL; }
 
 
-enum MoveType : u16 {
+enum MoveType : u32 {
     NORMAL,
     PROMOTION  = 1 << 14,
     EN_PASSANT = 2 << 14,
     CASTLING   = 3 << 14
 };
 
-// A move needs 16 bits to be stored
+// A duck chess move needs 22 bits to be stored
 //
 // bit  0- 5: destination square (from 0 to 63)
 // bit  6-11: origin square (from 0 to 63)
 // bit 12-13: promotion piece type - 2 (from KNIGHT-2 to QUEEN-2)
 // bit 14-15: special move flag: promotion (1), en passant (2), castling (3)
+// bit 16-21: duck square, i.e. the square the duck is placed on after the
+//            piece has moved (from 0 to 63)
 // NOTE: en passant bit is set only when a pawn can be captured
+//
+// The lower 16 bits ("piece move") have the same layout as in Stockfish. They
+// are used to index the butterfly-like history tables.
 //
 // Special cases are Move::none() and Move::null(). We can sneak these in because
 // in any normal move the destination square and origin square are always different,
@@ -443,15 +401,23 @@ enum MoveType : u16 {
 class Move {
    public:
     Move() = default;
-    constexpr explicit Move(u16 d) :
+    constexpr explicit Move(u32 d) :
         data(d) {}
 
     constexpr Move(Square from, Square to) :
         data((from << 6) + to) {}
 
+    constexpr Move(Square from, Square to, Square duck) :
+        data((u32(duck) << DuckSqShift) + (from << 6) + to) {}
+
     template<MoveType T>
     static constexpr Move make(Square from, Square to, PieceType pt = KNIGHT) {
         return Move(T + ((pt - KNIGHT) << 12) + (from << 6) + to);
+    }
+
+    template<MoveType T>
+    static constexpr Move make(Square from, Square to, Square duck, PieceType pt = KNIGHT) {
+        return Move((u32(duck) << DuckSqShift) + T + ((pt - KNIGHT) << 12) + (from << 6) + to);
     }
 
     constexpr Square from_sq() const {
@@ -464,11 +430,26 @@ class Move {
         return Square(data & 0x3F);
     }
 
+    constexpr Square duck_sq() const {
+        assert(is_ok());
+        return Square((data >> DuckSqShift) & 0x3F);
+    }
+
+    // Returns the same move with a different duck square
+    constexpr Move with_duck(Square duck) const {
+        return Move((data & PieceMoveMask) | (u32(duck) << DuckSqShift));
+    }
+
+    // The piece part of the move (without the duck square), see above
+    constexpr u16 piece_move() const { return u16(data & PieceMoveMask); }
+
     constexpr MoveType type_of() const { return MoveType(data & (3 << 14)); }
 
     constexpr PieceType promotion_type() const { return PieceType(((data >> 12) & 3) + KNIGHT); }
 
-    constexpr bool is_ok() const { return none().data != data && null().data != data; }
+    constexpr bool is_ok() const {
+        return none().piece_move() != piece_move() && null().piece_move() != piece_move();
+    }
 
     static constexpr Move null() { return Move(65); }
     static constexpr Move none() { return Move(0); }
@@ -478,17 +459,19 @@ class Move {
 
     constexpr explicit operator bool() const { return data != 0; }
 
-    constexpr u16 raw() const { return data; }
+    constexpr u32 raw() const { return data; }
 
     struct MoveHash {
         usize operator()(const Move& m) const { return make_key(m.data); }
     };
 
-    static constexpr int FromSqShift = 6;
-    static constexpr int ToSqShift   = 0;
+    static constexpr int FromSqShift   = 6;
+    static constexpr int ToSqShift     = 0;
+    static constexpr int DuckSqShift   = 16;
+    static constexpr u32 PieceMoveMask = 0xFFFF;
 
    protected:
-    u16 data;
+    u32 data;
 };
 
 }  // namespace Stockfish

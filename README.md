@@ -1,161 +1,201 @@
-<div align="center">
+# Duckfish
 
-  [![Stockfish][stockfish128-logo]][website-link]
+Duckfish is a free UCI engine for [Duck Chess](https://duckchess.com/), derived
+from [Stockfish](https://github.com/official-stockfish/Stockfish). It keeps the
+Stockfish framework (UCI handling, threading, transposition table, search
+structure, time management) and adapts move generation, search and evaluation
+to duck chess. It plays duck chess only; regular chess is not supported.
 
-  <h3>Stockfish</h3>
+Like Stockfish, Duckfish does not include a graphical user interface. Use it
+with a UCI-compatible GUI or tool that supports duck chess, or on the command
+line.
 
-  A free and strong UCI chess engine.
-  <br>
-  <strong>[Explore Stockfish docs »][wiki-link]</strong>
-  <br>
-  <br>
-  [Report bug][issue-link]
-  ·
-  [Open a discussion][discussions-link]
-  ·
-  [Discord][discord-link]
-  ·
-  [Blog][website-blog-link]
+## Duck chess rules
 
-  [![Build][build-badge]][build-link]
-  [![License][license-badge]][license-link]
-  <br>
-  [![Release][release-badge]][release-link]
-  [![Commits][commits-badge]][commits-link]
-  <br>
-  [![Website][website-badge]][website-link]
-  [![Fishtest][fishtest-badge]][fishtest-link]
-  [![Discord][discord-badge]][discord-link]
+Duck chess is chess with one extra, neutral piece: the duck.
 
-</div>
+* Every move consists of a normal piece move followed by placing the duck on
+  any empty square. The duck has to move; it may not stay on its square. In the
+  start position there is no duck on the board, and White places it with the
+  first move.
+* The duck blocks all pieces: it can be neither captured nor jumped over by
+  sliders (knights jump over it as over any piece), and pawns cannot push to or
+  through it.
+* There is no check. Kings may move to attacked squares, castling is allowed
+  out of, through and into attacked squares, and pinned pieces may move freely.
+  Castling requires the squares between king and rook (and their destination
+  squares) to be free of pieces and the duck.
+* En passant is allowed as in chess, unless the duck occupies the en passant
+  square.
+* The game is won by **capturing the enemy king**.
+* A player who has no legal move (stalemate) **wins**.
+* The 50-move rule and threefold repetition are draws.
 
-## Overview
+## Compiling
 
-[Stockfish][website-link] is a **free and strong UCI chess engine** derived from
-Glaurung 2.1 that analyzes chess positions and computes the optimal moves.
-
-Stockfish **does not include a graphical user interface** (GUI) that is required
-to display a chessboard and to make it easy to input moves. These GUIs are
-developed independently from Stockfish and are available online. **Read the
-documentation for your GUI** of choice for information about how to use
-Stockfish with it.
-
-See also the Stockfish [documentation][wiki-usage-link] for further usage help.
-
-## Files
-
-This distribution of Stockfish consists of the following files:
-
-  * [README.md][readme-link], the file you are currently reading.
-
-  * [Copying.txt][license-link], a text file containing the GNU General Public
-    License version 3.
-
-  * [AUTHORS][authors-link], a text file with the list of authors for the project.
-
-  * [src][src-link], a subdirectory containing the full source code, including a
-    Makefile that can be used to compile Stockfish on Unix-like systems.
-
-  * a file with the .nnue extension, storing the neural network for the NNUE
-    evaluation. Binary distributions will have this file embedded.
-
-## Contributing
-
-__See [Contributing Guide](CONTRIBUTING.md).__
-
-### Donating hardware
-
-Improving Stockfish requires a massive amount of testing. You can donate your
-hardware resources by installing the [Fishtest Worker][worker-link] and viewing
-the current tests on [Fishtest][fishtest-link].
-
-### Improving the code
-
-In the [chessprogramming wiki][programming-link], many techniques used in
-Stockfish are explained with a lot of background information.
-The [section on Stockfish][programmingsf-link] describes many features
-and techniques used by Stockfish. However, it is generic rather than
-focused on Stockfish's precise implementation.
-
-The engine testing is done on [Fishtest][fishtest-link].
-If you want to help improve Stockfish, please read this [guideline][guideline-link]
-first, where the basics of Stockfish development are explained.
-
-Discussions about Stockfish take place these days mainly in the Stockfish
-[Discord server][discord-link]. This is also the best place to ask questions
-about the codebase and how to improve it.
-
-## Compiling Stockfish
-
-Stockfish has support for 32 or 64-bit CPUs, certain hardware instructions,
-big-endian machines such as Power PC, and other platforms.
-
-On Unix-like systems, it should be easy to compile Stockfish directly from the
-source code with the included Makefile in the folder `src`. In general, it is
-recommended to run `make help` to see a list of make targets with corresponding
-descriptions. An example suitable for most Intel and AMD chips:
+A C++17 compiler (GCC, Clang or MinGW) and GNU make are required.
 
 ```
 cd src
 make -j profile-build
 ```
 
-Detailed compilation instructions for all platforms can be found in our
-[documentation][wiki-compile-link]. Our wiki also has information about
-the [UCI commands][wiki-uci-link] supported by Stockfish.
+This builds the executable `src/duckfish` (`duckfish.exe` on Windows) for the
+native architecture. To build for a specific CPU, pass `ARCH`, for example
+`make -j profile-build ARCH=x86-64-avx2`; `make help` lists all architectures
+and compilers. `make -j build` skips the profile-guided optimization step.
+
+The default evaluation network (`src/nn-*.nnue`) is embedded in the binary, so
+no network file has to be downloaded.
+
+## Usage
+
+Duckfish speaks the [UCI protocol](https://backscattering.de/chess/uci/).
+Duck chess GUIs and tools that were written for other duck chess engines
+usually select the variant with `setoption name UCI_Variant value duck`;
+Duckfish accepts this, but always plays duck chess.
+
+```
+uci
+setoption name Threads value 4
+setoption name Hash value 256
+position startpos moves e2e4,e4d5
+go movetime 1000
+```
+
+### Move notation
+
+A move is the piece move in UCI coordinate notation, followed by a comma, the
+destination square of the piece move and the square on which the duck is
+placed. This is the notation used by Fairy-Stockfish and other duck chess
+tools:
+
+```
+e2e4,e4d5      pawn e2-e4, then the duck goes to d5
+e7e8q,e8a3     promotion to a queen, duck to a3
+e1g1,g1e3      castling (e1h1,h1e3 with UCI_Chess960)
+```
+
+As input, the shorter form `e2e4@d5` is accepted as well.
+
+In FENs the duck is written as `*`, for example
+`rnbqkbnr/pppppppp/8/8/4*3/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1`.
+
+Since there is no check in duck chess, a mate score means that a king capture
+(or a winning stalemate) can be forced in the given number of moves.
+
+### UCI options
+
+* `Threads` (default 1): the number of search threads.
+* `Hash` (default 16): the size of the transposition table in MB.
+* `Clear Hash`: clears the transposition table and the search histories.
+* `Ponder` (default false): lets the GUI use pondering.
+* `MultiPV` (default 1): the number of principal variations to search and
+  output.
+* `Skill Level` (0-20, default 20), `UCI_LimitStrength`, `UCI_Elo`: weaken the
+  engine. The Elo scale is inherited from Stockfish and has not been
+  calibrated for duck chess.
+* `Move Overhead` (default 10): time in milliseconds reserved per move for
+  network and GUI delays.
+* `nodestime` (default 0): use searched nodes instead of wall time for time
+  management (as in Stockfish).
+* `UCI_Chess960` (default false): (double) Fischer Random duck chess.
+* `UCI_Variant` (only value: `duck`): for compatibility with tools that select
+  the variant with this option.
+* `UCI_ShowWDL` (default false): adds win/draw/loss estimates to the search
+  output. They are based on a simple model that has not been fitted to duck
+  chess games.
+* `EvalFile` (default: the embedded network): path to a network file. With an
+  empty value, Duckfish uses its small hand-crafted evaluation instead.
+* `NumaPolicy`, `Debug Log File`: as in Stockfish.
+
+### Other commands
+
+As in Stockfish, Duckfish understands a few non-UCI commands:
+
+* `bench`: searches a fixed set of duck chess positions and prints the
+  number of searched nodes (the bench signature). Every commit that changes
+  the search or the evaluation states the new signature in its message
+  (`Bench: <n>`).
+* `go perft <depth>`: counts the leaf nodes of the move generation tree.
+* `d`: shows the current position.
+* `eval`: shows the evaluation of the current position.
+* `flip`, `compiler`, `speedtest`, `help`.
+
+## Implementation notes
+
+[docs/techniques.md](docs/techniques.md) describes the duck chess specific
+search, move ordering and evaluation techniques in more detail.
+
+* Moves are 32 bits wide; bits 16-21 hold the duck square, the lower 16 bits
+  are the usual Stockfish move.
+* The duck square is part of the position state and of the hash key, and is
+  included in the occupancy, so attack generation treats it as a blocker.
+* Piece moves are generated first and then combined with all squares available
+  for the duck, which gives roughly 1000-2000 moves per position. The move
+  picker orders the duck squares of a piece move with a dedicated duck history
+  and a cheap static prior instead of sorting all moves.
+* The search adds duck specific pruning on top of the Stockfish techniques,
+  such as a limit on the number of duck squares tried per piece move and
+  pruning of duck squares that do not block a known refutation.
+* The default evaluation is an NNUE network whose output is used directly.
+  When no network is loaded, a small hand-crafted evaluation is used. There
+  are no endgame tablebases.
+
+## Testing
+
+The `tests` directory contains the generic test scripts, run from `src`
+after building:
+
+```
+../tests/signature.sh        # bench signature
+../tests/perft.sh            # move generation
+../tests/reprosearch.sh      # search reproducibility
+python3 ../tests/instrumented.py --none ./duckfish
+```
+
+`perft.sh` and `reprosearch.sh` need `expect`.
+
+## Strength
+
+Matches against [WakWak](https://github.com/Silverrzz/wakwak), the other strong duck chess engine
+(commit `a5b3ee8`, built from source with its default network, used only as a black-box opponent).
+Duckfish is this version (bench 841320, embedded network `nn-5b4b09aaf432`,
+`make -j build ARCH=x86-64-avx2`, no PGO).
+
+Setup: the duck chess fork of [fastchess](https://github.com/Silverrzz/fastchess) (commit `cfa3671`), 1 thread and 16 MB hash per engine,
+[`Duck-Balanced-Openings.epd`](https://github.com/Silverrzz/wakwak-books) with each opening played with both colours, four games at a time on a
+4-core cloud VM. Elo is Duckfish's, with a 95% interval from the pentanomial of game pairs. W/D/L is
+from Duckfish's point of view. No crashes, illegal moves, disconnects or time losses.
+
+| Match | Time control | Games | Elo | W / D / L | Pentanomial |
+|---|---|---|---|---|---|
+| Duckfish vs WakWak | 10+0.1 | 800 | **+79.1 ± 20.4** | 367 / 245 / 188 | [24, 51, 133, 106, 86] |
+| Duckfish vs WakWak | 20+0.2 | 400 | **+41.9 ± 27.7** | 156 / 136 / 108 | [18, 30, 64, 62, 26] |
+| Duckfish search with WakWak's evaluation network vs WakWak | 10+0.1 | 800 | **+192.6 ± 22.5** | 475 / 253 / 72 | [5, 29, 75, 140, 151] |
+| Duckfish search with WakWak's evaluation network vs WakWak | 20+0.2 | 400 | **+209.9 ± 29.4** | 240 / 136 / 24 | [0, 8, 43, 74, 75] |
+
+The pentanomial lists the game pairs scoring 0, 0.5, 1, 1.5 and 2 points.
+
+The last two rows isolate the search: both sides use the same evaluation network, so the difference
+comes from the search, time management and speed. For this, Duckfish was built with an experimental
+loader for WakWak's network (local build, not part of this repository, scale not tuned). Its raw
+evaluation was checked against WakWak's own output. That variant is about 40% slower than the
+release (about 0.76 M nodes/s in `bench` against 1.2 to 1.3 M); WakWak's own `bench` runs at about
+0.43 M nodes/s, but the two engines count nodes differently, so this is not a like-for-like speed
+comparison. All numbers are from a cloud VM and will differ on other hardware.
 
 ## Terms of use
 
-Stockfish is free and distributed under the
-[**GNU General Public License version 3**][license-link] (GPL v3). Essentially,
-this means you are free to do almost exactly what you want with the program,
-including distributing it among your friends, making it available for download
-from your website, selling it (either by itself or as part of some bigger
-software package), or using it as the starting point for a software project of
-your own.
+Duckfish, like Stockfish, is free software distributed under the
+**GNU General Public License version 3** (GPL v3). Essentially, you may
+distribute, modify and use it, also commercially, but if you distribute a
+binary, you must also make the complete source code (including your changes)
+available under the same license. See [Copying.txt](Copying.txt) for the full
+license text.
 
-The only real limitation is that whenever you distribute Stockfish in some way,
-you MUST always include the license and the full source code (or a pointer to
-where the source code can be found) to generate the exact binary you are
-distributing. If you make any changes to the source code, these changes must
-also be made available under GPL v3.
+## Credits
 
-## Acknowledgements
-
-Stockfish uses neural networks trained on [data provided by the Leela Chess Zero
-project][lc0-data-link], which is made available under the [Open Database License][odbl-link] (ODbL).
-
-
-[authors-link]:       https://github.com/official-stockfish/Stockfish/blob/master/AUTHORS
-[build-link]:         https://github.com/official-stockfish/Stockfish/actions/workflows/stockfish.yml
-[commits-link]:       https://github.com/official-stockfish/Stockfish/commits/master
-[discord-link]:       https://discord.gg/GWDRS3kU6R
-[issue-link]:         https://github.com/official-stockfish/Stockfish/issues/new?assignees=&labels=&template=BUG-REPORT.yml
-[discussions-link]:   https://github.com/official-stockfish/Stockfish/discussions/new
-[fishtest-link]:      https://tests.stockfishchess.org/tests
-[guideline-link]:     https://github.com/official-stockfish/fishtest/wiki/Creating-my-first-test
-[license-link]:       https://github.com/official-stockfish/Stockfish/blob/master/Copying.txt
-[programming-link]:   https://www.chessprogramming.org/Main_Page
-[programmingsf-link]: https://www.chessprogramming.org/Stockfish
-[readme-link]:        https://github.com/official-stockfish/Stockfish/blob/master/README.md
-[release-link]:       https://github.com/official-stockfish/Stockfish/releases/latest
-[src-link]:           https://github.com/official-stockfish/Stockfish/tree/master/src
-[stockfish128-logo]:  https://stockfishchess.org/images/logo/icon_128x128.png
-[uci-link]:           https://backscattering.de/chess/uci/
-[website-link]:       https://stockfishchess.org
-[website-blog-link]:  https://stockfishchess.org/blog/
-[wiki-link]:          https://github.com/official-stockfish/Stockfish/wiki
-[wiki-compile-link]:  https://github.com/official-stockfish/Stockfish/wiki/Compiling-from-source
-[wiki-uci-link]:      https://github.com/official-stockfish/Stockfish/wiki/UCI-&-Commands
-[wiki-usage-link]:    https://github.com/official-stockfish/Stockfish/wiki/Download-and-usage
-[worker-link]:        https://github.com/official-stockfish/fishtest/wiki/Running-the-worker
-[lc0-data-link]:      https://storage.lczero.org/files/training_data
-[odbl-link]:          https://opendatacommons.org/licenses/odbl/odbl-10.txt
-
-[build-badge]:        https://img.shields.io/github/actions/workflow/status/official-stockfish/Stockfish/stockfish.yml?branch=master&style=for-the-badge&label=stockfish&logo=github
-[commits-badge]:      https://img.shields.io/github/commits-since/official-stockfish/Stockfish/latest?style=for-the-badge
-[discord-badge]:      https://img.shields.io/discord/435943710472011776?style=for-the-badge&label=discord&logo=Discord
-[fishtest-badge]:     https://img.shields.io/website?style=for-the-badge&down_color=red&down_message=Offline&label=Fishtest&up_color=success&up_message=Online&url=https%3A%2F%2Ftests.stockfishchess.org%2Ftests%2Ffinished
-[license-badge]:      https://img.shields.io/github/license/official-stockfish/Stockfish?style=for-the-badge&label=license&color=success
-[release-badge]:      https://img.shields.io/github/v/release/official-stockfish/Stockfish?style=for-the-badge&label=official%20release
-[website-badge]:      https://img.shields.io/website?style=for-the-badge&down_color=red&down_message=Offline&label=website&up_color=success&up_message=Online&url=https%3A%2F%2Fstockfishchess.org
+Duckfish is built on the work of the Stockfish developers, who are listed in
+[AUTHORS](AUTHORS). Stockfish itself was derived from Glaurung 2.1 by Tord
+Romstad.

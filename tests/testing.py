@@ -121,7 +121,8 @@ class UnexpectedOutputException(Exception):
 
 
 class MiniTestFramework:
-    def __init__(self):
+    def __init__(self, skip=()):
+        self.skip = set(skip)
         self.passed_test_suites = 0
         self.failed_test_suites = 0
         self.passed_tests = 0
@@ -156,7 +157,11 @@ class MiniTestFramework:
     def __run(self, test_class) -> bool:
         test_instance = test_class()
         test_name = test_instance.__class__.__name__
-        test_methods = [m for m in test_instance.__ordered__ if m.startswith("test_")]
+        test_methods = [
+            m
+            for m in test_instance.__ordered__
+            if m.startswith("test_") and m not in self.skip
+        ]
 
         print(f"\nTest Suite: {test_name}")
 

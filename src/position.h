@@ -32,6 +32,7 @@
 #include "attacks.h"
 #include "bitboard.h"
 #include "misc.h"
+#include "nnue.h"
 #include "types.h"
 
 namespace Stockfish {
@@ -54,18 +55,20 @@ struct StateInfo {
     int    rule50;
     int    pliesFromNull;
     Square epSquare;
+    Square duckSquare;  // SQ_NONE before the first duck placement
 
     // Not copied when making a move (will be recomputed anyhow)
     Key                key;
-    Bitboard           checkersBB;
     StateInfo*         previous;
-    Bitboard           blockersForKing[COLOR_NB];
-    Bitboard           pinners[COLOR_NB];
-    Bitboard           checkSquares[PIECE_TYPE_NB];
     Bitboard           threats[PIECE_TYPE_NB];
     Piece              capturedPiece;
     int                repetition;
     std::array<u8, 32> piecePlacement;
+
+    // NNUE: changes made by the move leading to this state, and the
+    // (lazily computed) accumulator of this state
+    Eval::NNUE::DirtyPieces dirty;
+    Eval::NNUE::Accumulator accumulator;
 };
 
 
@@ -82,9 +85,23 @@ struct PositionSetError: std::runtime_error {
 };
 
 // Position class stores information regarding the board representation as
-// pieces, side to move, hash keys, castling info, etc. Important methods are
-// do_move() and undo_move(), used by the search to update node info when
-// traversing the search tree.
+// pieces, the duck, side to move, hash keys, castling info, etc. Important
+// methods are do_move() and undo_move(), used by the search to update node
+// info when traversing the search tree.
+//
+// Duck chess rules implemented here:
+//  - Every move consists of a regular piece move followed by placing the duck
+//    on any empty square different from its current square.
+//  - The duck blocks pieces (it can be neither captured nor jumped over by
+//    sliders), knights and kings simply cannot move onto it.
+//  - There is no check: kings may move into attacked squares, castling is
+//    allowed through attacked squares, and pinned pieces may move freely.
+//  - The game is won by capturing the enemy king. A player without any legal
+//    move (stalemate) wins.
+//
+// NOTE: pieces() returns the occupancy *including* the duck, so it can be used
+// directly for attack and move generation. Use pieces(WHITE) | pieces(BLACK)
+// to get the squares occupied by real pieces only.
 class Position {
    public:
     Position()                           = default;
@@ -93,11 +110,10 @@ class Position {
 
     // FEN string input/output
     std::optional<PositionSetError> set(const std::string& fenStr, bool isChess960, StateInfo* si);
-    std::optional<PositionSetError> set(const std::string& code, Color c, StateInfo* si);
     std::string                     fen() const;
 
     // Position representation
-    Bitboard pieces() const;  // All pieces
+    Bitboard pieces() const;  // All pieces and the duck
     template<typename... PieceTypes>
     Bitboard pieces(PieceTypes... pts) const;
     Bitboard pieces(Color c) const;
@@ -106,6 +122,8 @@ class Position {
     Piece                               piece_on(Square s) const;
     const std::array<Piece, SQUARE_NB>& piece_array() const;
     Square                              ep_square() const;
+    Square                              duck_square() const;
+    Bitboard                            duck() const;
     bool                                empty(Square s) const;
     template<PieceType Pt>
     int count(Color c) const;
@@ -115,38 +133,42 @@ class Position {
     Square square(Color c) const;
 
     // Castling
-    bool   can_castle(CastlingRights cr) const;
-    bool   castling_impeded(CastlingRights cr) const;
+    bool     can_castle(CastlingRights cr) const;
+    bool     castling_impeded(CastlingRights cr) const;
+    Bitboard castling_path(CastlingRights cr) const { return castlingPath[cr]; }
+    // Castling rights left after a move from/to the given squares
+    int castling_rights_after(Square from, Square to) const {
+        return st->castlingRights & ~(castlingRightsMask[from] | castlingRightsMask[to]);
+    }
     Square castling_rook_square(CastlingRights cr) const;
-
-    // Checking
-    Bitboard checkers() const;
-    Bitboard blockers_for_king(Color c) const;
-    Bitboard check_squares(PieceType pt) const;
-    Bitboard pinners(Color c) const;
 
     // Attacks to/from a given square
     Bitboard attackers_to(Square s) const;
     Bitboard attackers_to(Square s, Bitboard occupied) const;
-    void     update_slider_blockers(Color c) const;
     Bitboard xattacks_by(PieceType pt, Color c, Bitboard occupied) const;
     Bitboard threats_by(PieceType pt) const;
+
+    // Game end detection
+    bool has_king(Color c) const;
+    bool can_capture_king() const;  // Side to move can capture the enemy king
+
+    // Pseudo-checks (attacks on a king, no formal check in duck chess). The duck is
+    // ignored as a blocker: it has to move, so it can at most be moved to
+    // another square on the attack line.
+    Bitboard   king_attackers() const;                    // Enemy pieces attacking our king
+    CheckLevel check_level() const;                       // Of the side to move
+    CheckLevel gives_check(Move m, Square duckSq) const;  // duckSq: square to vacate
+    CheckLevel gives_check(Move m) const { return gives_check(m, m.duck_sq()); }
 
     // Properties of moves
     bool  legal(Move m) const;
     bool  capture(Move m) const;
     bool  capture_stage(Move m) const;
-    bool  gives_check(Move m) const;
     Piece moved_piece(Move m) const;
     Piece captured_piece() const;
 
     // Doing and undoing moves
-    void do_move(Move m, StateInfo& newSt);
-    void do_move(Move                   m,
-                 StateInfo&             newSt,
-                 bool                   givesCheck,
-                 Dirties&               dirties,
-                 const SharedHistories* worker = nullptr);
+    void do_move(Move m, StateInfo& newSt, const SharedHistories* history = nullptr);
     void undo_move(Move m);
     void do_null_move(StateInfo& newSt);
     void undo_null_move();
@@ -157,10 +179,14 @@ class Position {
     // Accessing hash keys
     Key key() const;
     Key prefetch_key(Move m) const;
-    Key material_key() const;
-    Key pawn_key() const;
-    Key minor_piece_key() const;
-    Key non_pawn_key(Color c) const;
+    Key duck_free_key() const;
+    Key duck_free_key_after(Move m) const;
+    // The same from prefetch_key(m)
+    static Key duck_free_key_of(Key prefetchKey, Move m);
+    Key        material_key() const;
+    Key        pawn_key() const;
+    Key        minor_piece_key() const;
+    Key        non_pawn_key(Color c) const;
 
     // Other properties of the position
     Color side_to_move() const;
@@ -168,12 +194,10 @@ class Position {
     bool  is_chess960() const;
     bool  is_draw(int ply) const;
     bool  is_repetition(int ply) const;
-    bool  upcoming_repetition(int ply) const;
     bool  has_repeated() const;
     int   rule50_count() const;
     Value non_pawn_material(Color c) const;
     Value non_pawn_material() const;
-    bool  dtz_is_dtm() const;  // Pawnless && (3-men || 4-men-minors-only)
 
     // Position consistency check, for debugging
     bool                            pos_is_ok() const;
@@ -182,34 +206,22 @@ class Position {
 
     StateInfo* state() const;
 
-    void put_piece(Piece pc, Square s, DirtyThreats* const dts = nullptr);
-    void remove_piece(Square s, DirtyThreats* const dts = nullptr);
-    void swap_piece(Square s, Piece pc, DirtyThreats* const dts = nullptr);
+    void put_piece(Piece pc, Square s);
+    void remove_piece(Square s);
+    void swap_piece(Square s, Piece pc);
 
    private:
     // Initialization helpers (used while setting up a position)
     void set_castling_right(Color c, Square rfrom);
     Key  compute_material_key() const;
     void set_state() const;
-    void set_extra_bitboards() const;
     void compute_threats() const;
 
     // Other helpers
-    template<bool ComputeRay = true>
-    void update_piece_threats(Piece               pc,
-                              bool                putPiece,
-                              Square              s,
-                              DirtyThreats* const dts,
-                              Bitboard            noRaysContaining = -1ULL) const;
-    void move_piece(Square from, Square to, DirtyThreats* const dts = nullptr);
+    void move_piece(Square from, Square to);
+    void place_duck(Square s);
     template<bool Do>
-    void do_castling(Color               us,
-                     Square              from,
-                     Square&             to,
-                     Square&             rfrom,
-                     Square&             rto,
-                     DirtyThreats* const dts = nullptr,
-                     DirtyPiece* const   dp  = nullptr);
+    void do_castling(Color us, Square from, Square& to, Square& rfrom, Square& rto);
     template<bool AfterMove = false>
     Key adjust_key50(Key k) const;
 
@@ -226,7 +238,6 @@ class Position {
     int        gamePly;
     Color      sideToMove;
     bool       chess960;
-    Dirties    scratchDirties;
 };
 
 std::ostream& operator<<(std::ostream& os, const Position& pos);
@@ -240,7 +251,7 @@ inline Piece Position::piece_on(Square s) const {
 
 inline const std::array<Piece, SQUARE_NB>& Position::piece_array() const { return board; }
 
-inline bool Position::empty(Square s) const { return piece_on(s) == NO_PIECE; }
+inline bool Position::empty(Square s) const { return !(pieces() & s); }
 
 inline Piece Position::moved_piece(Move m) const { return piece_on(m.from_sq()); }
 
@@ -275,6 +286,24 @@ inline Square Position::square(Color c) const {
 }
 
 inline Square Position::ep_square() const { return st->epSquare; }
+
+inline Square Position::duck_square() const { return st->duckSquare; }
+
+inline Bitboard Position::duck() const {
+    return st->duckSquare == SQ_NONE ? Bitboard(0) : square_bb(st->duckSquare);
+}
+
+inline bool Position::has_king(Color c) const { return bool(pieces(c, KING)); }
+
+inline bool Position::can_capture_king() const {
+    const Bitboard ksq = pieces(~sideToMove, KING);
+    return ksq && (attackers_to(lsb(ksq)) & pieces(sideToMove));
+}
+
+inline Bitboard Position::king_attackers() const {
+    const Bitboard ksq = pieces(sideToMove, KING);
+    return ksq ? attackers_to(lsb(ksq), pieces() ^ duck()) & pieces(~sideToMove) : Bitboard(0);
+}
 
 inline bool Position::can_castle(CastlingRights cr) const { return st->castlingRights & cr; }
 
@@ -312,14 +341,6 @@ inline Bitboard Position::threats_by(PieceType pt) const {
     return st->threats[pt];
 }
 
-inline Bitboard Position::checkers() const { return st->checkersBB; }
-
-inline Bitboard Position::blockers_for_king(Color c) const { return st->blockersForKing[c]; }
-
-inline Bitboard Position::pinners(Color c) const { return st->pinners[c]; }
-
-inline Bitboard Position::check_squares(PieceType pt) const { return st->checkSquares[pt]; }
-
 inline Key Position::key() const { return adjust_key50(st->key); }
 
 template<bool AfterMove>
@@ -346,11 +367,6 @@ inline int Position::game_ply() const { return gamePly; }
 inline int Position::rule50_count() const { return st->rule50; }
 
 inline bool Position::is_chess960() const { return chess960; }
-
-inline bool Position::dtz_is_dtm() const {
-    return !count<PAWN>()
-        && (count<ALL_PIECES>() == 3 || (count<ALL_PIECES>() == 4 && !pieces(QUEEN, ROOK)));
-}
 
 inline bool Position::capture(Move m) const {
     assert(m.is_ok());
@@ -382,22 +398,16 @@ inline bool Position::capture_stage(Move m) const {
 
 inline Piece Position::captured_piece() const { return st->capturedPiece; }
 
-inline void Position::put_piece(Piece pc, Square s, DirtyThreats* const dts) {
+inline void Position::put_piece(Piece pc, Square s) {
     board[s] = pc;
     byTypeBB[ALL_PIECES] |= byTypeBB[type_of(pc)] |= s;
     byColorBB[color_of(pc)] |= s;
     pieceCount[pc]++;
     pieceCount[make_piece(color_of(pc), ALL_PIECES)]++;
-
-    if (dts)
-        update_piece_threats(pc, true, s, dts);
 }
 
-inline void Position::remove_piece(Square s, DirtyThreats* const dts) {
+inline void Position::remove_piece(Square s) {
     Piece pc = board[s];
-
-    if (dts)
-        update_piece_threats(pc, false, s, dts);
 
     byTypeBB[ALL_PIECES] ^= s;
     byTypeBB[type_of(pc)] ^= s;
@@ -407,40 +417,20 @@ inline void Position::remove_piece(Square s, DirtyThreats* const dts) {
     pieceCount[make_piece(color_of(pc), ALL_PIECES)]--;
 }
 
-inline void Position::move_piece(Square from, Square to, DirtyThreats* const dts) {
+inline void Position::move_piece(Square from, Square to) {
     Piece    pc     = board[from];
     Bitboard fromTo = from | to;
-
-    if (dts)
-        update_piece_threats(pc, false, from, dts, fromTo);
 
     byTypeBB[ALL_PIECES] ^= fromTo;
     byTypeBB[type_of(pc)] ^= fromTo;
     byColorBB[color_of(pc)] ^= fromTo;
     board[from] = NO_PIECE;
     board[to]   = pc;
-
-    if (dts)
-        update_piece_threats(pc, true, to, dts, fromTo);
 }
 
-inline void Position::swap_piece(Square s, Piece pc, DirtyThreats* const dts) {
-    Piece old = board[s];
-
+inline void Position::swap_piece(Square s, Piece pc) {
     remove_piece(s);
-
-    if (dts)
-        update_piece_threats<false>(old, false, s, dts);
-
     put_piece(pc, s);
-
-    if (dts)
-        update_piece_threats<false>(pc, true, s, dts);
-}
-
-inline void Position::do_move(Move m, StateInfo& newSt) {
-    new (&scratchDirties.dirtyThreats) DirtyThreats;
-    do_move(m, newSt, gives_check(m), scratchDirties);
 }
 
 inline StateInfo* Position::state() const { return st; }

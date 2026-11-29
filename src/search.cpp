@@ -28,60 +28,99 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <list>
 #include <ratio>
 #include <string>
 #include <utility>
 
 #include "bitboard.h"
+#include "endgame.h"
 #include "evaluate.h"
 #include "history.h"
 #include "misc.h"
 #include "movegen.h"
 #include "movepick.h"
-#include "nnue/network.h"
-#include "nnue/nnue_accumulator.h"
+#include "nnue.h"
 #include "position.h"
-#include "syzygy/tbprobe.h"
+#include "searchparams.h"
 #include "thread.h"
 #include "timeman.h"
 #include "tt.h"
+#include "tune.h"
 #include "types.h"
 #include "uci.h"
 #include "ucioption.h"
+
+#if defined(USE_AVX2)
+    #include <immintrin.h>
+#endif
 
 namespace Stockfish {
 
 inline int lmr_divisor(int depth) {
     int d = std::min(depth, 16);
-    return 3000 + 7 * (d - 8) * (d - 8);
+    return SearchParams::LmrHistDiv + 7 * (d - 8) * (d - 8);
 }
 
-namespace TB = Tablebases;
-
-void syzygy_extend_pv(const OptionsMap&            options,
-                      const Search::LimitsType&    limits,
-                      Stockfish::Position&         pos,
-                      Stockfish::Search::RootMove& rootMove,
-                      Value&                       v,
-                      const usize                  multiPV);
-
 using namespace Search;
+using namespace SearchParams;
 
 namespace {
 
+// Returns the index of the first occurrence of v among the first n entries of
+// the array a of 64 elements, or n if there is none. All 64 entries must be
+// initialized.
+inline int find_u16(const u16* a, int n, u16 v) {
+
+    assert(0 <= n && n <= 64);
+
+#if defined(USE_AVX512)
+    const __m512i vv = _mm512_set1_epi16(i16(v));
+    const u64     eq = u64(_mm512_cmpeq_epi16_mask(_mm512_loadu_si512(a), vv))
+                 | (u64(_mm512_cmpeq_epi16_mask(_mm512_loadu_si512(a + 32), vv)) << 32);
+    const u64 m = n < 64 ? eq & ((u64(1) << n) - 1) : eq;
+    return m ? int(lsb(m)) : n;
+#elif defined(USE_AVX2)
+    const __m256i vv = _mm256_set1_epi16(i16(v));
+    for (int i = 0; i < n; i += 16)
+    {
+        const __m256i x  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
+        const u32     eq = u32(_mm256_movemask_epi8(_mm256_cmpeq_epi16(x, vv)));
+        if (eq)
+        {
+            const int idx = i + int(lsb(eq)) / 2;
+            return idx < n ? idx : n;
+        }
+    }
+    return n;
+#else
+    return int(std::find(a, a + n, v) - a);
+#endif
+}
+
 constexpr u64 NODES_LIMIT_OUTPUT = 10'000'000;
+
+// Weight in percent of a change of only the best duck square in the best move
+// instability count (a change of the piece move counts 100)
+constexpr int TmDuckInstab = 50;
+
+// Refutation pruning of duck twins at the root (MultiPV 1 only): a duck square
+// of a piece move is pruned once this many duck squares of it have been searched
+constexpr int RootRefut = 1;
 
 constexpr int SEARCHEDLIST_CAPACITY = 32;
 using SearchedList                  = ValueList<Move, SEARCHEDLIST_CAPACITY>;
 
 // Reductions lookup table indexed by depth or move number.
-const std::array<int, MAX_MOVES> reductions = [] {
+std::array<int, MAX_MOVES> reductions_table() {
     std::array<int, MAX_MOVES> table{};
     for (usize i = 1; i < table.size(); ++i)
-        table[i] = int(2872 / 128.0 * std::log(i));
+        table[i] = int(LmrTable / 128.0 * std::log(i));
     return table;
-}();
+}
+
+const std::array<int, MAX_MOVES> reductions = reductions_table();
 
 // (*Scalers):
 // The values with Scaler asterisks have proven non-linear scaling.
@@ -102,13 +141,15 @@ int correction_value(const Worker& w, const Position& pos, const Stack* const ss
     const int   bnpcv  = shared.nonpawn_correction_entry<BLACK>(pos)[us].nonPawnBlack;
     const int   cntcv =
       m.is_ok()
-          ? 7885
+          ? CorrContWeight
               * ((*(ss - 2)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()]
                  + (*(ss - 4)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()])
-            + 6307 * (*(ss - 6)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()]
+            + CorrCont6Weight
+                * (*(ss - 6)->continuationCorrectionHistory)[pos.piece_on(m.to_sq())][m.to_sq()]
           : 80695;
 
-    return 13806 * pcv + 9512 * micv + 11615 * (wnpcv + bnpcv) + cntcv;
+    return CorrPawnWeight * pcv + CorrMinorWeight * micv + CorrNonPawnWeight * (wnpcv + bnpcv)
+         + cntcv;
 }
 
 // Add correctionHistory value to raw staticEval and guarantee evaluation
@@ -145,8 +186,16 @@ void update_correction_history(const Position& pos,
 // Add a small random component to draw evaluations to avoid 3-fold blindness
 Value value_draw(usize nodes) { return VALUE_DRAW - 1 + Value(nodes & 0x2); }
 Value value_to_tt(Value v, int ply);
+
+// Bucket of the rule50 counter which determines the key of the position after
+// a reversible move (see Position::adjust_key50)
+u8 duck_free_rule50(const Position& pos) {
+    const int r = pos.rule50_count();
+    return u8(r < 13 ? 0 : std::min(255, (r - 13) / 8 + 1));
+}
 Value value_from_tt(Value v, int ply, int r50c);
 void  update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus);
+void  update_duck_history(const Position& pos, Search::Worker& workerThread, Move move, int bonus);
 void  update_quiet_histories(
    const Position& pos, Stack* ss, Search::Worker& workerThread, Move move, int bonus);
 void update_all_stats(const Position& pos,
@@ -158,6 +207,12 @@ void update_all_stats(const Position& pos,
                       SearchedList&   capturesSearched,
                       Depth           depth,
                       Move            ttMove);
+
+// Whether the side to move has any legal move
+bool has_piece_moves(const Position& pos) {
+    Move moves[MAX_PIECE_MOVES];
+    return generate_piece_moves<ALL>(pos, moves) != moves;
+}
 
 // Detect shuffling moves in order to limit search explosions. This code was
 // added in #6447 as non-regression, and so its parameters should not be tuned.
@@ -188,20 +243,49 @@ Search::Worker::Worker(SharedState&                   sharedState,
     manager(std::move(sm)),
     options(sharedState.options),
     threads(sharedState.threads),
-    tt(sharedState.tt),
-    network(sharedState.network),
-    refreshTable(network[token]) {
+    tt(sharedState.tt) {
     clear();
 }
 
-void Search::Worker::ensure_network_replicated() {
-    // Access once to force lazy initialization, avoiding initialization during search
-    (void) (network[numaAccessToken]);
+namespace {
+
+// Sorts the root moves stably, like std::stable_sort (the result is the same).
+// After a root search the list is nearly sorted: only a few moves got a new
+// score. With about 1500 root moves an insertion sort is then much faster.
+// If the list turns out to be far from sorted, std::stable_sort finishes the
+// job, which gives the same result, as the insertion sort keeps equal moves in
+// their original order.
+void sort_root_moves(RootMoves::iterator first, RootMoves::iterator last) {
+
+    const isize maxShifts = 16 * (last - first);
+    isize       shifts    = 0;
+
+    for (auto it = first + (first != last); it < last; ++it)
+    {
+        if (!(*it < *(it - 1)))
+            continue;
+
+        RootMove tmp = std::move(*it);
+        auto     j   = it;
+        do
+        {
+            *j = std::move(*(j - 1));
+            --j;
+            ++shifts;
+        } while (j > first && tmp < *(j - 1));
+        *j = std::move(tmp);
+
+        if (shifts > maxShifts)
+        {
+            std::stable_sort(first, last);
+            return;
+        }
+    }
 }
 
-void Search::Worker::start_searching() {
+}  // namespace
 
-    accumulatorStack.reset();
+void Search::Worker::start_searching() {
 
     // Non-main threads go directly to iterative_deepening()
     if (!is_mainthread())
@@ -217,8 +301,10 @@ void Search::Worker::start_searching() {
 
     if (rootMoves.empty())
     {
+        // Either our king has been captured (we lost) or we are stalemated,
+        // which in duck chess means that we win.
         main_manager()->updates.onUpdateNoMoves(
-          {0, {rootPos.checkers() ? -VALUE_MATE : VALUE_DRAW, rootPos}});
+          {0, {rootPos.has_king(rootPos.side_to_move()) ? VALUE_MATE : -VALUE_MATE, rootPos}});
         main_manager()->updates.onBestmove(UCIEngine::move(Move::none()), "");
         return;
     }
@@ -302,14 +388,16 @@ bool Search::Worker::iterative_deepening() {
 
     for (int i = 7; i > 0; --i)
     {
-        (ss - i)->continuationHistory =
-          &continuationHistory[0][0][NO_PIECE][0];  // Use as a sentinel
+        (ss - i)->continuationHistory = &continuationHistory[0][NO_PIECE][0];  // Use as a sentinel
         (ss - i)->continuationCorrectionHistory = &continuationCorrectionHistory[NO_PIECE][0];
         (ss - i)->staticEval                    = VALUE_NONE;
     }
 
     for (int i = 0; i <= MAX_PLY + 2; ++i)
-        (ss + i)->ply = i;
+    {
+        (ss + i)->ply        = i;
+        (ss + i)->duckKiller = SQ_NONE;
+    }
 
     ss->pv = &pv;
 
@@ -334,6 +422,8 @@ bool Search::Worker::iterative_deepening() {
     int  searchAgainCounter = 0;
     int  failHighRecovery   = 0;
     bool uciPvSent          = false;
+
+    rootRefut = multiPV == 1 ? RootRefut : 0;
 
     lowPlyHistory.fill(102);
 
@@ -385,7 +475,8 @@ bool Search::Worker::iterative_deepening() {
             selDepth = 0;
 
             // Reset aspiration window starting size
-            delta     = 5 + threadIdx % 8 + std::abs(rootMoves[pvIdx].meanSquaredScore) / 10193;
+            delta =
+              AspDelta + threadIdx % 8 + std::abs(rootMoves[pvIdx].meanSquaredScore) / AspMssDiv;
             Value avg = rootMoves[pvIdx].averageScore;
             alpha     = std::max(avg - delta, -VALUE_INFINITE);
             beta      = std::min(avg + delta, VALUE_INFINITE);
@@ -394,7 +485,7 @@ bool Search::Worker::iterative_deepening() {
                     && std::abs(rootMoves[pvIdx].previousScore) >= seekMateThreshold;
 
             // Adjust optimism based on root move's averageScore
-            optimism[us]  = 456 * avg / (std::abs(avg) + 85);
+            optimism[us]  = OptimismScoreMult * avg / (std::abs(avg) + OptimismScoreDiv);
             optimism[~us] = -optimism[us];
 
             // Start with a small aspiration window and, in the case of a fail
@@ -416,7 +507,7 @@ bool Search::Worker::iterative_deepening() {
                 // and we want to keep the same order for all the moves except the
                 // new PV that goes to the front. Note that in the case of MultiPV
                 // search the already searched PV lines are preserved.
-                std::stable_sort(rootMoves.begin() + pvIdx, rootMoves.begin() + pvLast);
+                sort_root_moves(rootMoves.begin() + pvIdx, rootMoves.begin() + pvLast);
 
                 // If search has been stopped, we break immediately. Sorting is
                 // safe because RootMoves is still valid, although it refers to
@@ -451,7 +542,7 @@ bool Search::Worker::iterative_deepening() {
                 else
                     break;
 
-                delta += 47 * delta / 128;
+                delta += AspGrowth * delta / 128;
 
                 assert(alpha >= -VALUE_INFINITE && beta <= VALUE_INFINITE);
             }
@@ -510,7 +601,7 @@ bool Search::Worker::iterative_deepening() {
             }
 
             // Sort the PV lines searched so far and update the GUI
-            std::stable_sort(rootMoves.begin() + pvFirst, rootMoves.begin() + pvIdx + 1);
+            sort_root_moves(rootMoves.begin() + pvFirst, rootMoves.begin() + pvIdx + 1);
 
             if (mainThread && !threads.stop && (pvIdx + 1 == multiPV || nodes > NODES_LIMIT_OUTPUT))
             {
@@ -529,7 +620,8 @@ bool Search::Worker::iterative_deepening() {
 
         if (!threads.stop)
         {
-            if (lastBestMovePV.empty() || lastBestMovePV[0] != rootMoves[0].pv[0])
+            if (lastBestMovePV.empty()
+                || lastBestMovePV[0].piece_move() != rootMoves[0].pv[0].piece_move())
                 lastBestMoveDepth = rootDepth;
 
             // Do not replace (shorter) mate scores from a previous iteration
@@ -583,18 +675,20 @@ bool Search::Worker::iterative_deepening() {
         {
             u64 nodesEffort = rootMoves[0].effort * 100000 / std::max(u64(1), u64(nodes));
 
-            double fallingEval = (11.48 + 2.30 * (mainThread->bestPreviousAverageScore - bestValue)
-                                  + 1.1 * (mainThread->iterValue[iterIdx] - bestValue))
-                               / 100.0;
-            fallingEval = std::clamp(fallingEval, 0.576, 1.728);
+            double fallingEval =
+              (TmFeBase / 100.0
+               + TmFeK1 / 100.0 * (mainThread->bestPreviousAverageScore - bestValue)
+               + TmFeK2 / 100.0 * (mainThread->iterValue[iterIdx] - bestValue))
+              / 100.0;
+            fallingEval = std::clamp(fallingEval, TmFeMin / 1000.0, TmFeMax / 1000.0);
 
             // If the bestMove is stable over several iterations, reduce time accordingly
-            timeReduction = std::clamp(
-              interpolate(double(rootDepth - lastBestMoveDepth), 4.96, 18.79, 0.639, 1.712), 0.629,
-              1.544);
+            timeReduction = std::clamp(interpolate(double(rootDepth - lastBestMoveDepth),
+                                                   TmRedLo / 100.0, TmRedHi / 100.0, 0.639, 1.712),
+                                       0.629, 1.544);
 
             double reduction =
-              (1.468 + mainThread->previousTimeReduction) / (2.284 * timeReduction);
+              (TmRedNum / 1000.0 + mainThread->previousTimeReduction) / (2.284 * timeReduction);
 
             // Age out and update PV variability metric
             totBestMoveChanges /= 2;
@@ -604,7 +698,9 @@ bool Search::Worker::iterative_deepening() {
                 th->worker->bestMoveChanges = 0;
             }
 
-            double bestMoveInstability = 1.077 + 2.229 * totBestMoveChanges / threads.size();
+            double bestMoveInstability =
+              TmInstBase / 1000.0
+              + TmInstCoef / 1000.0 * totBestMoveChanges / 100.0 / threads.size();
 
             double highBestMoveEffort = std::clamp(
               interpolate(i64(nodesEffort), i64(75800), i64(104510), 0.969, 0.714), 0.693, 0.838);
@@ -631,7 +727,8 @@ bool Search::Worker::iterative_deepening() {
                     threads.stop = true;
             }
             else
-                threads.increaseDepth = mainThread->ponder || elapsedTime <= totalTime * 0.50;
+                threads.increaseDepth =
+                  mainThread->ponder || elapsedTime <= totalTime * (TmIncDepth / 100.0);
         }
 
         mainThread->iterValue[iterIdx] = bestValue;
@@ -657,16 +754,14 @@ bool Search::Worker::iterative_deepening() {
     return uciPvSent;
 }
 
-void Search::Worker::do_move(Position&    pos,
-                             const Move   move,
-                             StateInfo&   st,
-                             const bool   givesCheck,
-                             const bool   capture,
-                             Stack* const ss) {
-    // prefetch_key() does not model castling, en passant or promotion exactly.
+void Search::Worker::do_move(
+  Position& pos, const Move move, StateInfo& st, const bool capture, Stack* const ss) {
+    // prefetch_key() does not model en passant captures and promotions exactly.
     // The correction-history prefetches also approximate castling and promotion.
     // For these rare moves the prefetches land on unused lines.
-    prefetch(tt.get_cluster(pos.prefetch_key(move)));
+    const Key childKey = pos.prefetch_key(move);
+    prefetch(tt.get_cluster(childKey));
+    prefetch(&duckFreeMoves[Position::duck_free_key_of(childKey, move) & (DuckFreeSize - 1)]);
 
     if (ss != nullptr)
     {
@@ -680,31 +775,27 @@ void Search::Worker::do_move(Position&    pos,
 
     ++nodes;
 
-    Dirties& dirties = accumulatorStack.push(pos);
-    pos.do_move(move, st, givesCheck, dirties, &sharedHistory);
+    const Piece movedPiece = pos.moved_piece(move);
+
+    pos.do_move(move, st, &sharedHistory);
 
     if (ss != nullptr)
     {
-        auto& dirtyPiece = dirties.dirtyPiece;
-        ss->currentMove  = move;
-        ss->continuationHistory =
-          &continuationHistory[ss->inCheck][capture][dirtyPiece.pc][move.to_sq()];
+        ss->currentMove         = move;
+        ss->continuationHistory = &continuationHistory[capture][movedPiece][move.to_sq()];
         ss->continuationCorrectionHistory =
-          &continuationCorrectionHistory[dirtyPiece.pc][move.to_sq()];
+          &continuationCorrectionHistory[movedPiece][move.to_sq()];
     }
 }
 
 void Search::Worker::do_null_move(Position& pos, StateInfo& st, Stack* const ss) {
     pos.do_null_move(st);
     ss->currentMove                   = Move::null();
-    ss->continuationHistory           = &continuationHistory[0][0][NO_PIECE][0];
+    ss->continuationHistory           = &continuationHistory[0][NO_PIECE][0];
     ss->continuationCorrectionHistory = &continuationCorrectionHistory[NO_PIECE][0];
 }
 
-void Search::Worker::undo_move(Position& pos, const Move move) {
-    pos.undo_move(move);
-    accumulatorStack.pop();
-}
+void Search::Worker::undo_move(Position& pos, const Move move) { pos.undo_move(move); }
 
 void Search::Worker::undo_null_move(Position& pos) { pos.undo_null_move(); }
 
@@ -713,26 +804,25 @@ void Search::Worker::undo_null_move(Position& pos) { pos.undo_null_move(); }
 void Search::Worker::clear() {
     mainHistory.fill(-5);
     captureHistory.fill(-742);
+    duckHistory.fill(-3800);
+    duckSquareHistory.fill(0);
+    duckFreeMoves.assign(DuckFreeSize, DuckFreeEntry{});
 
     // Each thread clears its part of the dynamically-sized shared histories.
     // The constant-size continuation history is initialized by thread 0 of each NUMA node.
     sharedHistory.correctionHistory.clear_range(-5, numaThreadIdx, numaTotal);
-    sharedHistory.pawnHistory.clear_range(-1338, numaThreadIdx, numaTotal);
 
     if (numaThreadIdx == 0)
-        for (bool inCheck : {false, true})
-            for (StatsType c : {NoCaptures, Captures})
-                for (auto& to : continuationHistory[inCheck][c])
-                    for (auto& h : to)
-                        h.fill(-586);
+        for (StatsType c : {NoCaptures, Captures})
+            for (auto& to : continuationHistory[c])
+                for (auto& h : to)
+                    h.fill(-586);
 
     ttMoveHistory = 0;
 
     for (auto& to : continuationCorrectionHistory)
         for (auto& h : to)
             h.fill(5);
-
-    refreshTable.clear(network[numaAccessToken]);
 }
 
 
@@ -752,14 +842,6 @@ Value Search::Worker::search(
     // Limit the depth if extensions made it too large
     depth = std::min(depth, MAX_PLY - 1);
 
-    // Check if we have an upcoming move that draws by repetition
-    if (!rootNode && alpha < VALUE_DRAW && pos.upcoming_repetition(ss->ply))
-    {
-        alpha = value_draw(nodes);
-        if (alpha >= beta)
-            return alpha;
-    }
-
     assert(-VALUE_INFINITE <= alpha && alpha < beta && beta <= VALUE_INFINITE);
     assert(PvNode || (alpha == beta - 1));
     assert(0 < depth && depth < MAX_PLY);
@@ -772,7 +854,7 @@ Value Search::Worker::search(
     Move  move, excludedMove, bestMove;
     Depth extension, newDepth;
     Value bestValue, value, eval, maxValue, probCutBeta;
-    bool  givesCheck, improving, priorCapture, opponentWorsening;
+    bool  improving, priorCapture, opponentWorsening;
     bool  capture, ttCapture;
     int   priorReduction;
     Piece movedPiece;
@@ -781,7 +863,6 @@ Value Search::Worker::search(
     SearchedList quietsSearched;
 
     // Step 1. Initialize node
-    ss->inCheck   = pos.checkers();
     priorCapture  = pos.captured_piece();
     Color us      = pos.side_to_move();
     ss->moveCount = 0;
@@ -803,10 +884,18 @@ Value Search::Worker::search(
 
     if (!rootNode)
     {
-        // Step 2. Check for aborted search or immediate draw
+        // Step 2. Check for a decided game, aborted search or immediate draw.
+        // In duck chess the game is lost when the king has been captured, so a
+        // position where the side to move can capture the enemy king is won.
+        if (!pos.has_king(us))
+            return mated_in(ss->ply);
+
+        if (pos.can_capture_king())
+            return mate_in(ss->ply + 1);
+
         if (threads.stop.load(std::memory_order_relaxed) || pos.is_draw(ss->ply)
             || ss->ply >= MAX_PLY)
-            return (ss->ply >= MAX_PLY && !ss->inCheck) ? evaluate(pos) : value_draw(nodes);
+            return ss->ply >= MAX_PLY ? evaluate(pos) : value_draw(nodes);
 
         // Step 3. Mate distance pruning. Even if we mate at the next move our score
         // would be at best mate_in(ss->ply + 1), but if alpha is already bigger because
@@ -821,12 +910,20 @@ Value Search::Worker::search(
 
     assert(0 <= ss->ply && ss->ply < MAX_PLY);
 
+    // Our king is attacked in a way the duck cannot block (by a pawn, knight or
+    // king, or by several pieces). Like being in check in chess, the static
+    // evaluation is unreliable and we have to find a parry.
+    // Exact: also a single slider that cannot be blocked (adjacent, or the only
+    // blocking square is the duck's current square).
+    const bool inHardThreat = pos.check_level() == HARD_CHECK;
+
     Square prevSq  = ((ss - 1)->currentMove).is_ok() ? ((ss - 1)->currentMove).to_sq() : SQ_NONE;
     bestMove       = Move::none();
     priorReduction = (ss - 1)->reduction;
     (ss - 1)->reduction        = 0;
     ss->statScore              = 0;
     (ss + 2)->cutoffCnt        = 0;
+    (ss + 2)->duckKiller       = SQ_NONE;
     (ss + 1)->priorNMPFailHigh = 0;
 
     const auto correctionValue = correction_value(*this, pos, ss);
@@ -838,17 +935,70 @@ Value Search::Worker::search(
 
     ss->ttHit    = ttHit;
     ttData.move  = rootNode ? rootMoves[pvIdx].pv[0] : ttHit ? ttData.move : Move::none();
+    ss->reply    = ttData.move;
     ttData.value = ttHit ? value_from_tt(ttData.value, ss->ply, pos.rule50_count()) : VALUE_NONE;
     ss->ttPv     = excludedMove ? ss->ttPv : PvNode || (ttHit && ttData.is_pv);
-    ttCapture    = ttData.move && pos.capture_stage(ttData.move);
+
+    // Use the best move of a position which differs only by the duck square
+    // (typically a sibling node) as TT move if there is none, otherwise try it
+    // right after the TT move. If its duck square is not available, the duck is
+    // placed according to the duck history.
+    const Key   duckFreeKey   = pos.duck_free_key();
+    const Value alphaOrig     = alpha;
+    Move        hintMove      = Move::none();
+    Value       duckFreeValue = VALUE_NONE;
+    Depth       duckFreeDepth = 0;
+    if (!rootNode)
+    {
+        const auto& e = duckFreeMoves[duckFreeKey & (DuckFreeSize - 1)];
+        if (e.key == u32(duckFreeKey >> 32) && e.move)
+        {
+            if (pos.legal(e.move))
+            {
+                hintMove = e.move;
+
+                // The same full move leads to the same child position. Its key
+                // also depends on the rule50 counter unless the move resets it.
+                if (e.depth && e.value != VALUE_NONE
+                    && (e.rule50 == duck_free_rule50(pos) || pos.capture(e.move)
+                        || type_of(pos.moved_piece(e.move)) == PAWN))
+                {
+                    duckFreeValue = e.value;
+                    duckFreeDepth = e.depth;
+#ifndef NDEBUG
+                    StateInfo dst;
+                    pos.do_move(e.move, dst);
+                    assert(pos.key() == e.childKey);
+                    pos.undo_move(e.move);
+#endif
+                }
+            }
+            else
+            {
+                Bitboard ducks = duck_squares(pos, e.move);
+                int      best  = std::numeric_limits<int>::min();
+                Square   to    = e.move.to_sq();
+                while (ducks)
+                {
+                    Square d = pop_lsb(ducks);
+                    int    v = duckHistory[us][to][d];
+                    if (v > best)
+                    {
+                        best     = v;
+                        hintMove = e.move.with_duck(d);
+                    }
+                }
+                if (hintMove && !pos.legal(hintMove))
+                    hintMove = Move::none();
+            }
+        }
+    }
+    ttCapture = ttData.move && pos.capture_stage(ttData.move);
 
     // Step 5. Static evaluation of the position
     Value unadjustedStaticEval = VALUE_NONE;
 
-    // Skip early pruning when in check
-    if (ss->inCheck)
-        ss->staticEval = eval = (ss - 2)->staticEval;
-    else if (excludedMove)
+    if (excludedMove)
         unadjustedStaticEval = eval = ss->staticEval;
     else if (ss->ttHit)
     {
@@ -881,13 +1031,14 @@ Value Search::Worker::search(
     // Similarly, opponentWorsening is true if our static evaluation is better
     // for us than at the last ply.
     improving         = ss->staticEval > (ss - 2)->staticEval;
-    opponentWorsening = ss->staticEval > -(ss - 1)->staticEval;
+    opponentWorsening = ss->staticEval > -(ss - 1)->staticEval + OwMargin;
 
     // Hindsight adjustment of reductions based on static evaluation difference
     if (priorReduction >= 3 && !opponentWorsening)
         depth++;
-    if (priorReduction >= 2 && depth >= 2 && ss->staticEval + (ss - 1)->staticEval > 166)
+    if (priorReduction >= 2 && depth >= 2 && ss->staticEval + (ss - 1)->staticEval > HindsightEval)
         depth--;
+
 
     // Step 6. At non-PV nodes we check for an early TT cutoff. Note that we
     //         always check the validity of the TT value because of access races.
@@ -903,11 +1054,12 @@ Value Search::Worker::search(
             {
                 // Bonus for a quiet ttMove that fails high
                 if (!ttCapture)
-                    update_quiet_histories(pos, ss, *this, ttData.move, 131 * depth);
+                    update_quiet_histories(pos, ss, *this, ttData.move, HistTtCutBonus * depth);
 
                 // Extra penalty for early quiet moves of the previous ply
                 if (prevSq != SQ_NONE && (ss - 1)->moveCount < 5 && !priorCapture)
-                    update_continuation_histories(ss - 1, pos.piece_on(prevSq), prevSq, -2210);
+                    update_continuation_histories(ss - 1, pos.piece_on(prevSq), prevSq,
+                                                  -HistTtCutMalus);
             }
 
             // Partial workaround for the graph history interaction problem.
@@ -924,13 +1076,19 @@ Value Search::Worker::search(
 
                     // Check that the ttValue after the tt move would also trigger a cutoff
                     if (!is_valid(ttDataNext.value))
+                    {
                         return ttData.value;
+                    }
 
                     if ((ttData.value >= beta) == (-ttDataNext.value >= beta))
+                    {
                         return ttData.value;
+                    }
                 }
                 else
+                {
                     return ttData.value;
+                }
             }
         }
         // Case B: No cutoff, but depth was sufficient, so the bound points the wrong way.
@@ -945,104 +1103,51 @@ Value Search::Worker::search(
         }
     }
 
-    // Step 7. Tablebases probe
-    if (!rootNode && !excludedMove && tbConfig.cardinality)
+    // Step 6b. Cutoff with the lower bound of a position which differs only by
+    // the duck square: its best move is legal here and leads to the same child.
+    if (!PvNode && !excludedMove && duckFreeValue != VALUE_NONE && duckFreeDepth >= depth
+        && duckFreeValue >= beta && pos.rule50_count() < 96)
     {
-        int piecesCount = pos.count<ALL_PIECES>();
-
-        if (piecesCount <= tbConfig.cardinality
-            && (piecesCount < tbConfig.cardinality || depth >= tbConfig.probeDepth)
-            && pos.rule50_count() == 0 && !pos.can_castle(ANY_CASTLING))
-        {
-            TB::ProbeState err;
-            TB::WDLScore   wdl = TB::probe_wdl(pos, &err);
-
-            // Force check of time on the next occasion
-            if (is_mainthread())
-                main_manager()->callsCnt = 0;
-
-            if (err != TB::ProbeState::FAIL)
-            {
-                ++tbHits;
-
-                int drawScore = tbConfig.useRule50 ? 1 : 0;
-
-                Value tbValue = VALUE_TB - ss->ply;
-
-                // Use the range VALUE_TB to VALUE_TB_WIN_IN_MAX_PLY to score
-                value = wdl < -drawScore ? -tbValue
-                      : wdl > drawScore  ? tbValue
-                                         : VALUE_DRAW + 2 * wdl * drawScore;
-
-                Bound b = wdl < -drawScore ? BOUND_UPPER
-                        : wdl > drawScore  ? BOUND_LOWER
-                                           : BOUND_EXACT;
-
-                if (b == BOUND_EXACT || (b == BOUND_LOWER ? value >= beta : value <= alpha))
-                {
-                    ttWriter.write(posKey, value_to_tt(value, ss->ply), ss->ttPv, b,
-                                   std::min(MAX_PLY - 1, depth + 6), Move::none(), VALUE_NONE,
-                                   tt.generation());
-
-                    return value;
-                }
-
-                if (PvNode)
-                {
-                    if (b == BOUND_LOWER)
-                        bestValue = value, alpha = std::max(alpha, bestValue);
-                    else
-                        maxValue = value;
-                }
-            }
-        }
+        ss->reply = hintMove;
+        return duckFreeValue;
     }
 
-    if (ss->inCheck)
-        goto moves_loop;
-
     // Use static evaluation difference to improve quiet move ordering
-    if (((ss - 1)->currentMove).is_ok() && !(ss - 1)->inCheck && !priorCapture)
+    if (((ss - 1)->currentMove).is_ok() && !priorCapture)
     {
         int evalDiff = std::clamp(-int((ss - 1)->staticEval + ss->staticEval), -189, 194) + 60;
-        mainHistory[~us][((ss - 1)->currentMove).raw()] << evalDiff * 11;
-        if (!ttHit && type_of(pos.piece_on(prevSq)) != PAWN
-            && ((ss - 1)->currentMove).type_of() != PROMOTION)
-            sharedHistory.pawn_entry(pos)[pos.piece_on(prevSq)][prevSq] << evalDiff * 13;
+        mainHistory[~us][((ss - 1)->currentMove).piece_move()] << evalDiff * HistEvalDiff;
     }
 
 
     // Step 8. Razoring
     // If eval is really low, skip search entirely and return the qsearch value
-    if (allNode && eval < alpha - 342 * depth && !seekMate)
-        return qsearch<NonPV>(pos, ss, alpha, beta);
-
-    // Step 9. Futility pruning: child node
-    // The depth condition is important for mate finding. It should NOT be tuned.
-    if (!ss->ttPv && depth < (seekMate ? 6 : 19) && eval >= beta && (!ttData.move || ttCapture)
-        && !is_loss(beta) && !is_win(eval))
+    if (allNode && !inHardThreat && eval < alpha - RazorMargin * depth && !seekMate)
     {
-        Value futilityMult = std::min(45 + depth * 4, 85);
-        futilityMult -= 20 * !ss->ttHit;
+        return qsearch<NonPV>(pos, ss, alpha, beta);
+    }
 
-        Value futilityMargin = futilityMult * depth
-                             - (2789 * improving + 335 * opponentWorsening) * futilityMult / 1024
-                             + std::abs(correctionValue) / 198435;
-
-        if (eval - futilityMargin >= beta)
-            return (661 * beta + 363 * eval) / 1024;
+    // Step 9. Futility pruning: child node. The margins are for the
+    // evaluation with the NNUE network.
+    if (!ss->ttPv && !inHardThreat && !excludedMove && !seekMate && depth < 10
+        && eval - (RfpMargin * depth - RfpImproving * improving) >= beta
+        && (!ttData.move || ttCapture) && !is_loss(beta) && !is_win(eval))
+    {
+        return beta + (eval - beta) / 3;
     }
 
     // Step 10. Null move search with verification search
-    if (cutNode
-        && ss->staticEval + 50 * ss->priorNMPFailHigh >= beta - 13 * depth - 47 * improving + 365
+    if (cutNode && !inHardThreat
+        && ss->staticEval + NmpPriorFailHigh * ss->priorNMPFailHigh
+             >= beta - NmpDepth * depth - NmpImproving * improving + NmpMargin
         && !excludedMove && pos.non_pawn_material(us) && ss->ply >= nmpMinPly && beta >= -2000)
     {
         assert((ss - 1)->currentMove != Move::null());
 
         // Null move dynamic reduction based on depth
         // Odd threads reduce one ply less
-        Depth R = 7 + depth / 3 + std::max((ss->staticEval - beta) / 256, 0) - int(threadIdx & 1);
+        Depth R = NmpBaseR + depth / 3 + std::max((ss->staticEval - beta) / NmpEvalDiv, 0)
+                - int(threadIdx & 1);
         R -= seekMate * R / 2;
         do_null_move(pos, st, ss);
 
@@ -1089,13 +1194,16 @@ Value Search::Worker::search(
     // Step 12. ProbCut
     // If we have a good enough capture (or queen promotion) and a reduced search
     // returns a value much above beta, we can (almost) safely prune the previous move.
-    probCutBeta = beta + 241 - 64 * improving;
-    if (depth >= 3 && !is_decisive(beta) && !(is_valid(ttData.value) && ttData.value < probCutBeta))
+    probCutBeta = beta + ProbCutMargin - ProbCutImproving * improving;
+    if (!rootNode && depth >= 3 && !inHardThreat && !is_decisive(beta)
+        && !(is_valid(ttData.value) && ttData.value < probCutBeta))
     {
         assert(probCutBeta < VALUE_INFINITE && probCutBeta > beta);
 
-        MovePicker mp(pos, ttData.move, probCutBeta - ss->staticEval, &captureHistory);
-        Depth      probCutDepth = depth - (improving ? 5 : 3);
+        MovePicker mp(pos, ttData.move, probCutBeta - ss->staticEval, &captureHistory,
+                      &duckHistory);
+        mp.set_duck_square_history(&duckSquareHistory);
+        Depth probCutDepth = depth - (improving ? 5 : 3);
 
         while ((move = mp.next_move()) != Move::none())
         {
@@ -1107,7 +1215,7 @@ Value Search::Worker::search(
             capture = pos.capture_stage(move);
             assert(capture);
 
-            do_move(pos, move, st, pos.gives_check(move), capture, ss);
+            do_move(pos, move, st, capture, ss);
             // Perform a preliminary qsearch to verify that the move holds
             value = -qsearch<NonPV>(pos, ss + 1, -probCutBeta, -probCutBeta + 1);
 
@@ -1120,35 +1228,64 @@ Value Search::Worker::search(
 
             if (value >= probCutBeta)
             {
+                ss->reply = move;
+
                 // Save ProbCut data into transposition table
                 ttWriter.write(posKey, value_to_tt(value, ss->ply), ss->ttPv, BOUND_LOWER,
                                probCutDepth + 1, move, unadjustedStaticEval, tt.generation());
 
                 if (!is_decisive(value))
+                {
                     return value - (probCutBeta - beta);
+                }
             }
         }
     }
 
-moves_loop:  // When in check, search starts here
-
     // Step 13. A small ProbCut idea
-    probCutBeta = beta + 428;
-    if ((ttData.bound & BOUND_LOWER) && ttData.depth >= depth - 4 && ttData.value >= probCutBeta
-        && !is_decisive(beta) && is_valid(ttData.value) && !is_decisive(ttData.value) && !seekMate)
+    probCutBeta = beta + SmallProbCutMargin;
+    if (!rootNode && (ttData.bound & BOUND_LOWER) && ttData.depth >= depth - 4
+        && ttData.value >= probCutBeta && !is_decisive(beta) && is_valid(ttData.value)
+        && !is_decisive(ttData.value) && !seekMate)
+    {
         return probCutBeta;
+    }
 
     const PieceToHistory* contHist[] = {
       (ss - 1)->continuationHistory, (ss - 2)->continuationHistory, (ss - 3)->continuationHistory,
       (ss - 4)->continuationHistory, (ss - 5)->continuationHistory, (ss - 6)->continuationHistory};
 
 
-    MovePicker mp(pos, ttData.move, depth, &mainHistory, &lowPlyHistory, &captureHistory, contHist,
-                  &sharedHistory, ss->ply);
+    MovePicker mp(pos, ttData.move ? ttData.move : hintMove, depth, &mainHistory, &lowPlyHistory,
+                  &captureHistory, contHist, &sharedHistory, &duckHistory, ss->ply);
+    mp.set_duck_square_history(&duckSquareHistory);
+    if (ttData.move)
+        mp.set_second_move(hintMove);
+    if (ss->duckKiller != SQ_NONE)
+        mp.add_duck_bonus(ss->duckKiller, DuckKillerBonus);
+    // Our own previous duck square: the opponent had to move the duck away
+    if (DuckPrevBonus && ss->ply >= 2 && (ss - 2)->currentMove.is_ok()
+        && (ss - 2)->currentMove.duck_sq() != SQ_NONE)
+        mp.add_duck_bonus((ss - 2)->currentMove.duck_sq(), DuckPrevBonus);
+    mp.set_duck_reduction(!PvNode && depth <= NeutralMaxDepth && !is_decisive(alpha)
+                          && !is_decisive(beta));
+
+    // The root moves are reordered between root searches, so index them anew
+    if (rootNode)
+        index_root_moves();
 
     value = bestValue;
 
     int moveCount = 0;
+
+    // Piece moves searched so far (with any duck square), the number of duck
+    // squares searched with each of them, and the intersection of the sets of
+    // squares which block the reply that refuted it (all squares if one of its
+    // moves was not refuted, or the reply is unknown)
+    u16      searchedPieceMoves[64] = {};
+    u8       searchedPieceMoveDucks[64];
+    Bitboard refutationInter[64];
+    int      searchedPieceMoveCount = 0;
 
     // Step 14. Loop through all legal moves until no moves remain
     // or a beta cutoff occurs.
@@ -1162,8 +1299,12 @@ moves_loop:  // When in check, search starts here
         // At root obey the "searchmoves" option and skip moves not listed in Root
         // Move List. In MultiPV mode we also skip PV moves that have been already
         // searched and those of lower "TB rank" if we are in a TB root position.
-        if (rootNode && !std::count(rootMoves.begin() + pvIdx, rootMoves.begin() + pvLast, move))
-            continue;
+        if (rootNode)
+        {
+            const usize idx = root_move_index(move);
+            if (idx < pvIdx || idx >= pvLast)
+                continue;
+        }
 
         ss->moveCount = ++moveCount;
 
@@ -1176,76 +1317,123 @@ moves_loop:  // When in check, search starts here
         extension  = 0;
         capture    = pos.capture_stage(move);
         movedPiece = pos.moved_piece(move);
-        givesCheck = pos.gives_check(move);
 
         // Calculate new depth for this move
         newDepth = depth - 1;
+
+        const int  pmIdx = find_u16(searchedPieceMoves, searchedPieceMoveCount, move.piece_move());
+        const bool knownPieceMove = pmIdx < searchedPieceMoveCount;
+        const int  pmDucks        = knownPieceMove ? searchedPieceMoveDucks[pmIdx] : 0;
 
         int r = reduction(improving, depth, moveCount);
 
         // Decrease reduction for PvNodes
         if (PvNode)
-            r -= 512;
+            r -= LmrPvNode;
 
         // Increase reduction for ttPv nodes
         // (*Scaler) Larger values scale well.
         if (ss->ttPv)
-            r += 929;
+            r += LmrTtPv;
+
+        // Refutation pruning of duck twins at the root (see RootRefut). Same rule
+        // as below, which does not run at the root: a duck square which blocks none
+        // of the replies that refuted the earlier duck squares of the same piece
+        // move is skipped. The skipped move must get the lowest score, otherwise
+        // its stale score from the previous iteration would sort it wrongly.
+        if (rootNode && rootRefut && depth >= 2 && moveCount > 1 && knownPieceMove
+            && pmDucks >= rootRefut && !is_loss(bestValue)
+            && !(refutationInter[pmIdx] & move.duck_sq()))
+        {
+            rootMoves[root_move_index(move)].score = -VALUE_INFINITE;
+            continue;
+        }
 
         // Step 15. Pruning at shallow depths.
         // Depth conditions are important for mate finding.
-        if (!rootNode && pos.non_pawn_material(us) && !is_loss(bestValue))
+        // Unlike in chess, this is also done in pawn endgames: zugzwang is rare in duck
+        // chess and the branching factor is huge without pruning.
+        if (!rootNode && !is_loss(bestValue))
         {
             // Skip quiet moves if movecount exceeds our threshold
-            if (moveCount >= (3 + depth * depth) / (2 - improving))
+            if (moveCount >= (LmpBase + LmpDepth * depth * depth / 1024) / (2 - improving))
+            {
                 mp.skip_quiet_moves();
+            }
+
+            const int duckHist = duckHistory[us][move.to_sq()][move.duck_sq()];
+
+            // Limit the number of duck squares tried per piece move: a few good
+            // duck squares are usually enough to know whether a piece move works.
+            // The limit grows with depth and is much larger for captures. Duck
+            // squares are emitted in order of their history, so once a duck
+            // square is skipped, the rest of the piece move is skipped as well.
+            if (pmDucks
+                && pmDucks * 1024 >= DcBase + DcDepth * depth + DcImproving * improving
+                                       + DcCapture * capture + duckHist * DcHist / 1024)
+            {
+                mp.skip_piece_move(move);
+                continue;
+            }
+
+            // Refutation pruning. If the same piece move has already failed low
+            // with other duck squares, a new duck square which does not block
+            // all of the replies that refuted them most likely does not help either.
+            if ((!PvNode || (RefutPv && pmDucks >= RefutPv)) && knownPieceMove
+                && !(refutationInter[pmIdx] & move.duck_sq()))
+                continue;
 
             // Reduced depth of the next LMR search
             int lmrDepth = newDepth - r / 1024;
 
-            if (capture || givesCheck)
+            if (capture)
             {
                 Piece capturedPiece = pos.piece_on(move.to_sq());
                 int   captHist = captureHistory[movedPiece][move.to_sq()][type_of(capturedPiece)];
 
                 // Futility pruning for captures
-                if (!givesCheck && lmrDepth < 8)
+                if (lmrDepth < 8)
                 {
-                    Value futilityValue = ss->staticEval + 234 + 247 * lmrDepth
-                                        + PieceValue[capturedPiece] + 134 * captHist / 1024;
+                    Value futilityValue = ss->staticEval + CaptFutBase + CaptFutDepth * lmrDepth
+                                        + PieceValue[capturedPiece] + CaptFutHist * captHist / 1024;
 
                     if (futilityValue <= alpha)
+                    {
                         continue;
+                    }
                 }
 
-                // SEE based pruning for captures and checks.
+                // SEE based pruning for captures.
                 // Avoid pruning sacrifices of our last piece for stalemate.
-                int margin = 177 * depth + captHist * 34 / 1024;
+                int margin = CaptSeeDepth * depth + captHist * CaptSeeHist / 1024;
                 if ((alpha >= VALUE_DRAW || pos.non_pawn_material(us) != PieceValue[movedPiece])
                     && !pos.see_ge(move, -margin))
+                {
                     continue;
+                }
             }
-            else if (!ss->followPV || !PvNode)
+            else if ((!ss->followPV || !PvNode))
             {
                 int history = (*contHist[0])[movedPiece][move.to_sq()]
-                            + (*contHist[1])[movedPiece][move.to_sq()]
-                            + sharedHistory.pawn_entry(pos)[movedPiece][move.to_sq()];
+                            + (*contHist[1])[movedPiece][move.to_sq()];
 
                 // Continuation history based pruning
-                if (history < -4136 * depth)
+                if (history < -ContHistPrune * depth)
+                {
                     continue;
+                }
 
-                history += 69 * mainHistory[us][move.raw()] / 32;
+                history += LmrMainHist * mainHistory[us][move.piece_move()] / 32;
 
                 // (*Scaler): Generally, lower divisors scale well
                 lmrDepth += history / lmr_divisor(depth);
 
-                Value futilityValue =
-                  ss->staticEval + 119 * lmrDepth + 90 * (ss->staticEval > alpha) + 164;
+                Value futilityValue = ss->staticEval + QuietFutDepth * lmrDepth
+                                    + QuietFutAlpha * (ss->staticEval > alpha) + QuietFutBase;
 
                 // Futility pruning: parent node
                 // (*Scaler): Generally, more frequent futility pruning scales well
-                if (!ss->inCheck && lmrDepth < 12 && futilityValue <= alpha)
+                if (lmrDepth < 12 && futilityValue <= alpha)
                 {
                     if (bestValue <= futilityValue && !is_decisive(bestValue)
                         && !is_win(futilityValue))
@@ -1256,8 +1444,10 @@ moves_loop:  // When in check, search starts here
                 lmrDepth = std::max(lmrDepth, 0);
 
                 // Prune moves with negative SEE
-                if (!pos.see_ge(move, -23 * lmrDepth * lmrDepth))
+                if (!pos.see_ge(move, -QuietSee * lmrDepth * lmrDepth))
+                {
                     continue;
+                }
             }
         }
 
@@ -1277,7 +1467,8 @@ moves_loop:  // When in check, search starts here
             && is_valid(ttData.value) && !is_decisive(ttData.value) && (ttData.bound & BOUND_LOWER)
             && ttData.depth >= depth - 3 && !is_shuffling(move, ss, pos) && !seekMate)
         {
-            Value singularBeta  = ttData.value - (59 + 66 * (ss->ttPv && !PvNode)) * depth / 63;
+            Value singularBeta =
+              ttData.value - (SeBetaMargin + SeBetaTtPv * (ss->ttPv && !PvNode)) * depth / 63;
             Depth singularDepth = newDepth / 2;
 
             ss->excludedMove = move;
@@ -1287,10 +1478,12 @@ moves_loop:  // When in check, search starts here
             if (value < singularBeta)
             {
                 int corrValAdj   = std::abs(correctionValue) / 198368;
-                int doubleMargin = -2 + 204 * PvNode - 152 * !ttCapture - corrValAdj
+                int doubleMargin = SeDoubleBase + SeDoublePv * PvNode
+                                 - SeDoubleNoCapture * !ttCapture - corrValAdj
                                  - 1175 * ttMoveHistory / 114178 - (ss->ply > rootDepth) * 38;
-                int tripleMargin = 70 + 279 * PvNode - 188 * !ttCapture + 81 * ss->ttPv - corrValAdj
-                                 - (ss->ply > rootDepth) * 43;
+                int tripleMargin = SeTripleBase + SeTriplePv * PvNode
+                                 - SeTripleNoCapture * !ttCapture + SeTripleTtPv * ss->ttPv
+                                 - corrValAdj - (ss->ply > rootDepth) * 43;
 
                 extension =
                   1 + (value < singularBeta - doubleMargin) + (value < singularBeta - tripleMargin);
@@ -1308,7 +1501,7 @@ moves_loop:  // When in check, search starts here
             {
                 ttMoveHistory << -421 - 110 * depth;
 
-                if (!ss->inCheck && value > ss->staticEval)
+                if (value > ss->staticEval)
                 {
                     const int bonus =
                       std::clamp(int(value - ss->staticEval) * 664 / 1024,
@@ -1335,7 +1528,8 @@ moves_loop:  // When in check, search starts here
         u64 nodeCount = rootNode ? u64(nodes) : 0;
 
         // Step 17. Make the move
-        do_move(pos, move, st, givesCheck, capture, ss);
+        (ss + 1)->reply = Move::none();
+        do_move(pos, move, st, capture, ss);
 
         // Add extension to new depth
         newDepth += extension;
@@ -1344,53 +1538,53 @@ moves_loop:  // When in check, search starts here
 
         // Decrease reduction for PvNodes (*Scaler)
         if (ss->ttPv)
-            r -= 3023 + PvNode * 1004 + (ttData.value > alpha) * 885
-               + (ttData.depth >= depth) * (816 + cutNode * 940);
+            r -= LmrTtPvDec + PvNode * LmrTtPvDecPv + (ttData.value > alpha) * LmrTtPvDecAlpha
+               + (ttData.depth >= depth) * (LmrTtPvDecDepth + cutNode * LmrTtPvDecCut);
 
         // Base reduction offset to compensate for other tweaks
-        r += 697;
+        r += LmrOffset;
 
-        r -= moveCount * 65;
-        r -= std::abs(correctionValue) / 26310;
+        r -= std::abs(correctionValue) / LmrCorrDiv;
 
         // Increase reduction for cut nodes
         if (cutNode)
-            r += 4026 + 933 * !ttData.move;
+            r += LmrCutNode + LmrCutNoTtMove * !ttData.move;
 
         // Increase reduction if ttMove is a capture
         if (ttCapture)
-            r += 1079;
+            r += LmrTtCapture;
 
         // Increase reduction if next ply has a lot of fail high
         if ((ss + 1)->cutoffCnt > 1)
-            r += 264 + 1095 * ((ss + 1)->cutoffCnt > 2) + 1138 * allNode;
+            r +=
+              LmrCutoffCnt + LmrCutoffCnt2 * ((ss + 1)->cutoffCnt > 2) + LmrCutoffAllNode * allNode;
 
         // For first picked move (ttMove) reduce reduction
         else if (move == ttData.move)
-            r -= 2179;
+            r -= LmrTtMove;
 
         if (capture)
-            ss->statScore = 873 * int(PieceValue[pos.captured_piece()]) / 128
+            ss->statScore = LmrStatCapture * int(PieceValue[pos.captured_piece()]) / 128
                           + captureHistory[movedPiece][move.to_sq()][type_of(pos.captured_piece())];
         else
-            ss->statScore =
-              (2252 * mainHistory[us][move.raw()] + 1126 * (*contHist[0])[movedPiece][move.to_sq()]
-               + 1093 * (*contHist[1])[movedPiece][move.to_sq()])
-              / 1024;
+            ss->statScore = (LmrStatMain * mainHistory[us][move.piece_move()]
+                             + LmrStatCont0 * (*contHist[0])[movedPiece][move.to_sq()]
+                             + LmrStatCont1 * (*contHist[1])[movedPiece][move.to_sq()])
+                          / 1024;
 
         // Decrease/increase reduction for moves with a good/bad history
-        r -= ss->statScore * 439 / 4096;
+        r -= ss->statScore * LmrStatScoreDiv / 4096;
 
         if (!capture && !is_decisive(alpha))
             r += 3 * std::clamp(alpha - eval, -64, 96);
 
         // Scale up reductions for expected ALL nodes
         if (allNode)
-            r += r * 276 / (256 * depth + 268);
+            r += r * LmrAllNode / (256 * depth + 268);
 
-        // When seeking a mate, reduce non-checking moves more and checking moves less
+        // When seeking a mate, reduce moves more
         if (seekMate && r > 0)
-            r += (givesCheck ? -r : r) / 4;
+            r += r / 4;
 
         // Apply the computed LMR
         if (depth >= 2 && moveCount > 1)
@@ -1412,13 +1606,16 @@ moves_loop:  // When in check, search starts here
             {
                 // Adjust full-depth search based on LMR results - if the result was
                 // good enough search deeper, if it was bad enough search shallower.
-                const bool doDeeperSearch    = d < newDepth && value > bestValue + 53;
-                const bool doShallowerSearch = value < bestValue + 8;
+                const bool doDeeperSearch =
+                  d < newDepth && value > bestValue + LmrDeeperMargin && ss->ply < 2 * rootDepth;
+                const bool doShallowerSearch = value < bestValue + LmrShallowerMargin;
 
                 newDepth += doDeeperSearch - doShallowerSearch;
 
                 if (newDepth > d)
+                {
                     value = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, newDepth, !cutNode);
+                }
 
                 // Post LMR continuation history updates
                 update_continuation_histories(ss, movedPiece, move.to_sq(), 1334);
@@ -1430,11 +1627,12 @@ moves_loop:  // When in check, search starts here
         {
             // Increase reduction if ttMove is not present
             if (!ttData.move)
-                r += 1127;
+                r += LmrNoTtMoveFull;
 
             // If expected reduction is high, we reduce search depth here
-            value = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha,
-                                   newDepth - (r > 5234) - (r > 5487 && newDepth > 2), !cutNode);
+            value = -search<NonPV>(
+              pos, ss + 1, -(alpha + 1), -alpha,
+              newDepth - (r > LmrFullDepthR1) - (r > LmrFullDepthR2 && newDepth > 2), !cutNode);
         }
 
         // Step 20. For PV nodes only, do a full PV search on the first move
@@ -1459,6 +1657,37 @@ moves_loop:  // When in check, search starts here
         // Step 21. Undo move
         undo_move(pos, move);
 
+        {
+            // The reply which refuted the move: the best (or TT) move of the
+            // child node, otherwise the best move of the child position with
+            // any duck square
+            Move reply = (ss + 1)->reply;
+            if (!reply)
+            {
+                const Key   childKey = pos.duck_free_key_after(move);
+                const auto& e        = duckFreeMoves[childKey & (DuckFreeSize - 1)];
+                if (e.key == u32(childKey >> 32))
+                    reply = e.move;
+            }
+
+            const Bitboard blockers =
+              value > alpha || !reply || reply.type_of() == CASTLING
+                ? ~Bitboard(0)
+                : Attacks::between_bb(reply.from_sq(), reply.to_sq()) | reply.duck_sq();
+
+            if (knownPieceMove)
+            {
+                searchedPieceMoveDucks[pmIdx] += searchedPieceMoveDucks[pmIdx] < 255;
+                refutationInter[pmIdx] &= blockers;
+            }
+            else if (searchedPieceMoveCount < 64)
+            {
+                searchedPieceMoveDucks[searchedPieceMoveCount] = 1;
+                refutationInter[searchedPieceMoveCount]        = blockers;
+                searchedPieceMoves[searchedPieceMoveCount++]   = move.piece_move();
+            }
+        }
+
         assert(value > -VALUE_INFINITE && value < VALUE_INFINITE);
 
         // Step 22. Check for a new best move
@@ -1470,7 +1699,8 @@ moves_loop:  // When in check, search starts here
 
         if (rootNode)
         {
-            RootMove& rm = *std::find(rootMoves.begin(), rootMoves.end(), move);
+            assert(root_move_index(move) < rootMoves.size());
+            RootMove& rm = rootMoves[root_move_index(move)];
 
             rm.effort += nodes - nodeCount;
 
@@ -1529,8 +1759,16 @@ moves_loop:  // When in check, search starts here
                 // We record how often the best move has been changed in each iteration.
                 // This information is used for time management. In MultiPV mode,
                 // we must take care to only do this for the first PV line.
+                // Only changes of the piece move count: the best duck square changes
+                // very often and is much less relevant for time management.
                 if (moveCount > 1 && !pvIdx)
-                    ++bestMoveChanges;
+                {
+                    const Move curBest = bestMove ? bestMove : rootMoves[0].pv[0];
+                    if (curBest.piece_move() != move.piece_move())
+                        bestMoveChanges += 100;
+                    else if (curBest != move)
+                        bestMoveChanges += TmDuckInstab;
+                }
             }
             else
                 // All other moves but the PV are set to the lowest value: this
@@ -1580,19 +1818,22 @@ moves_loop:  // When in check, search starts here
             (capture ? capturesSearched : quietsSearched).push_back(move);
     }
 
-    // Step 23. Check for mate and stalemate, otherwise update bestmove/countermove stats
 
-    assert(moveCount || !ss->inCheck || excludedMove || !MoveList<ALL>(pos).size());
+    // Step 23. Check for mate and stalemate, otherwise update bestmove/countermove stats
 
     // Adjust best value for fail high cases
     if (bestValue >= beta && !is_decisive(bestValue) && !is_decisive(alpha))
         bestValue = (bestValue * depth + beta) / (depth + 1);
 
-    // All legal moves have been searched: if there are no legal moves, it
-    // must be a mate or a stalemate (just a fail low score if we are in a
-    // singular extension search).
+    // No move has been searched. Moves after which the opponent can capture our
+    // king are skipped, so if there are legal moves we lose on the next move.
+    // Otherwise it is a stalemate, which in duck chess is a win for the
+    // stalemated side and is scored like a king capture on the next move.
+    // (Just a fail low score if we are in a singular extension search.)
     if (!moveCount)
-        bestValue = excludedMove ? alpha : ss->inCheck ? mated_in(ss->ply) : VALUE_DRAW;
+        bestValue = excludedMove         ? alpha
+                  : has_piece_moves(pos) ? mated_in(ss->ply + 2)
+                                         : mate_in(ss->ply + 1);
 
     // If there is a move that produces search value greater than alpha,
     // we update the stats of searched moves.
@@ -1611,8 +1852,8 @@ moves_loop:  // When in check, search starts here
         bonusScale -= (ss - 1)->statScore / 98;
         bonusScale += std::min(59 * depth, 420);
         bonusScale += 186 * ((ss - 1)->moveCount > 9);
-        bonusScale += 142 * (!ss->inCheck && bestValue <= ss->staticEval - 106);
-        bonusScale += 159 * (!(ss - 1)->inCheck && bestValue <= -(ss - 1)->staticEval - 68);
+        bonusScale += 142 * (bestValue <= ss->staticEval - 106);
+        bonusScale += 159 * (bestValue <= -(ss - 1)->staticEval - 68);
 
         bonusScale = std::max(bonusScale, 0);
 
@@ -1623,10 +1864,7 @@ moves_loop:  // When in check, search starts here
         update_continuation_histories(ss - 1, pos.piece_on(prevSq), prevSq,
                                       scaledBonus * 263 / 16384);
 
-        mainHistory[~us][((ss - 1)->currentMove).raw()] << scaledBonus * 215 / 32768;
-
-        if (type_of(pos.piece_on(prevSq)) != PAWN && ((ss - 1)->currentMove).type_of() != PROMOTION)
-            sharedHistory.pawn_entry(pos)[pos.piece_on(prevSq)][prevSq] << scaledBonus * 324 / 8192;
+        mainHistory[~us][((ss - 1)->currentMove).piece_move()] << scaledBonus * 215 / 32768;
     }
 
     // Bonus for prior capture countermove that caused the fail low
@@ -1657,20 +1895,81 @@ moves_loop:  // When in check, search starts here
                        moveCount != 0 ? depth : std::min(MAX_PLY - 1, depth + 6), bestMove,
                        unadjustedStaticEval, tt.generation());
 
+    if (bestMove)
+        ss->reply = bestMove;
+
+    if (bestMove && !excludedMove)
+    {
+        auto& e = duckFreeMoves[duckFreeKey & (DuckFreeSize - 1)];
+        e.key   = u32(duckFreeKey >> 32);
+        e.move  = bestMove;
+
+        // The score is a lower bound for the best move unless it is a mate score
+        // (or not even a lower bound, if bestMove was promoted on a tie)
+        const bool lower = bestValue > alphaOrig && !is_decisive(bestValue);
+        e.value          = lower ? i16(bestValue) : i16(VALUE_NONE);
+        e.depth          = lower ? u8(std::clamp(depth, 0, 255)) : 0;
+        e.rule50         = duck_free_rule50(pos);
+#ifndef NDEBUG
+        StateInfo dst;
+        pos.do_move(bestMove, dst);
+        e.childKey = pos.key();
+        pos.undo_move(bestMove);
+#endif
+    }
+
     // Adjust correction history if the best move is not a capture and
     // the error direction matches whether we are above/below bounds.
-    if (!ss->inCheck && !(bestMove && pos.capture(bestMove))
-        && (bestValue > ss->staticEval) == bool(bestMove))
+    if (!(bestMove && pos.capture(bestMove)) && (bestValue > ss->staticEval) == bool(bestMove))
     {
         auto bonus =
           std::clamp(int(bestValue - ss->staticEval) * depth * (bestMove ? 12 : 18) / 128,
                      -CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
-        update_correction_history(pos, ss, *this, 1061 * bonus / 1024);
+        update_correction_history(pos, ss, *this, CorrBonus * bonus / 1024);
     }
 
     // The search is now complete
     assert(-VALUE_INFINITE < bestValue && bestValue < VALUE_INFINITE);
     return bestValue;
+}
+
+
+// Indexes the root moves by piece move and duck square, so that a root move
+// can be found in constant time. With about 1500 root moves in duck chess,
+// linear searches at the root are too slow.
+void Search::Worker::index_root_moves() {
+
+    if (rootPieceMoveSlot.empty())
+        rootPieceMoveSlot.assign(usize(1) << 16, 0);
+
+    for (u16 pm : rootSlotPieceMoves)
+        rootPieceMoveSlot[pm] = 0;
+    rootSlotPieceMoves.clear();
+    rootSlotIndex.clear();
+
+    for (usize i = 0; i < rootMoves.size(); ++i)
+    {
+        const Move m    = rootMoves[i].pv[0];
+        const u16  pm   = m.piece_move();
+        u16&       slot = rootPieceMoveSlot[pm];
+        if (!slot)
+        {
+            rootSlotIndex.emplace_back();
+            rootSlotIndex.back().fill(0);
+            rootSlotPieceMoves.push_back(pm);
+            slot = u16(rootSlotIndex.size());
+        }
+        rootSlotIndex[slot - 1][m.duck_sq()] = u16(i + 1);
+    }
+}
+
+// Returns the index of the given move in rootMoves, or rootMoves.size() if it
+// is not a root move. index_root_moves() has to be called first.
+usize Search::Worker::root_move_index(Move m) const {
+
+    const u16 slot = rootPieceMoveSlot[m.piece_move()];
+    const u16 idx  = slot ? rootSlotIndex[slot - 1][m.duck_sq()] : 0;
+    return idx ? usize(idx - 1) : rootMoves.size();
 }
 
 
@@ -1689,21 +1988,13 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     assert(alpha >= -VALUE_INFINITE && alpha < beta && beta <= VALUE_INFINITE);
     assert(PvNode || (alpha == beta - 1));
 
-    // Check if we have an upcoming move that draws by repetition
-    if (alpha < VALUE_DRAW && pos.upcoming_repetition(ss->ply))
-    {
-        alpha = value_draw(nodes);
-        if (alpha >= beta)
-            return alpha;
-    }
-
     PVMoves   pv;
     StateInfo st;
 
     Key   posKey;
     Move  move, bestMove;
     Value bestValue, value, futilityBase;
-    bool  pvHit, givesCheck, capture;
+    bool  pvHit, capture;
     int   moveCount;
 
     // Step 1. Initialize node
@@ -1713,19 +2004,33 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         ss->pv->clear();
     }
 
-    bestMove    = Move::none();
-    ss->inCheck = pos.checkers();
-    moveCount   = 0;
+    bestMove  = Move::none();
+    moveCount = 0;
+
+    // Check for the available remaining time also here: with 1000-2000 moves
+    // per position, the first iterations call search() only a few times.
+    if (is_mainthread())
+        main_manager()->check_time(*this);
 
     // Used to send selDepth info to GUI (selDepth counts from 1, ply from 0)
     if (PvNode && selDepth < ss->ply + 1)
         selDepth = ss->ply + 1;
 
-    // Step 2. Check for an immediate draw or maximum ply reached
+    // Step 2. Check for a decided game, an immediate draw or maximum ply reached
+    if (!pos.has_king(pos.side_to_move()))
+        return mated_in(ss->ply);
+
+    if (pos.can_capture_king())
+        return mate_in(ss->ply + 1);
+
     if (pos.is_draw(ss->ply) || ss->ply >= MAX_PLY)
-        return (ss->ply >= MAX_PLY && !ss->inCheck) ? evaluate(pos) : VALUE_DRAW;
+        return ss->ply >= MAX_PLY ? evaluate(pos) : VALUE_DRAW;
 
     assert(0 <= ss->ply && ss->ply < MAX_PLY);
+
+    // Without a parry against a hard king threat we lose, so we cannot stand
+    // pat and search all parrying moves instead (like check evasions in chess).
+    const bool inHardThreat = hard_threat(pos, king_threats(pos));
 
     // Step 3. Transposition table lookup
     posKey                         = pos.key();
@@ -1735,6 +2040,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     ttData.move  = ttHit ? ttData.move : Move::none();
     ttData.value = ttHit ? value_from_tt(ttData.value, ss->ply, pos.rule50_count()) : VALUE_NONE;
     pvHit        = ttHit && ttData.is_pv;
+    ss->reply    = ttData.move;
 
     // At non-PV nodes we check for an early TT cutoff
     if (!PvNode && ttData.depth >= DEPTH_QS && is_valid(ttData.value)
@@ -1743,9 +2049,6 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 
     // Step 4. Static evaluation of the position
     Value unadjustedStaticEval = VALUE_NONE;
-    if (ss->inCheck)
-        bestValue = futilityBase = -VALUE_INFINITE;
-    else
     {
         const auto correctionValue = correction_value(*this, pos, ss);
 
@@ -1772,11 +2075,14 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
               to_corrected_static_eval(unadjustedStaticEval, correctionValue);
         }
 
+        if (inHardThreat)
+            bestValue = futilityBase = -VALUE_INFINITE;
+
         // Stand pat. Return immediately if static value is at least beta
-        if (bestValue >= beta)
+        else if (bestValue >= beta)
         {
             assert(!is_decisive(bestValue));
-            bestValue = (441 * bestValue + 583 * beta) / 1024;
+            bestValue = (QsStandPat * bestValue + (1024 - QsStandPat) * beta) / 1024;
 
             if (!ss->ttHit)
                 ttWriter.write(posKey, VALUE_NONE, false, BOUND_LOWER, DEPTH_UNSEARCHED,
@@ -1784,21 +2090,27 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
             return bestValue;
         }
 
-        if (bestValue > alpha)
-            alpha = bestValue;
+        else
+        {
+            if (bestValue > alpha)
+                alpha = bestValue;
 
-        futilityBase = ss->staticEval + 306;
+            futilityBase = ss->staticEval + QsFutBase;
+        }
     }
 
-    const PieceToHistory* contHist[] = {(ss - 1)->continuationHistory};
+    const PieceToHistory* contHist[] = {
+      (ss - 1)->continuationHistory, (ss - 2)->continuationHistory, (ss - 3)->continuationHistory,
+      (ss - 4)->continuationHistory, (ss - 5)->continuationHistory, (ss - 6)->continuationHistory};
 
     Square prevSq = ((ss - 1)->currentMove).is_ok() ? ((ss - 1)->currentMove).to_sq() : SQ_NONE;
 
     // Initialize a MovePicker object for the current position, and prepare
     // to search the moves. We presently use two stages of move generator in
-    // quiescence search: captures, or evasions only when in check.
-    MovePicker mp(pos, ttData.move, DEPTH_QS, &mainHistory, &lowPlyHistory, &captureHistory,
-                  contHist, &sharedHistory, ss->ply);
+    // quiescence search: captures (and queen promotions) only.
+    MovePicker mp(pos, ttData.move, inHardThreat ? 1 : DEPTH_QS, &mainHistory, &lowPlyHistory,
+                  &captureHistory, contHist, &sharedHistory, &duckHistory, ss->ply);
+    mp.set_duck_square_history(&duckSquareHistory);
 
     // Step 5. Loop through all legal moves until no moves remain
     // or a beta cutoff occurs.
@@ -1806,8 +2118,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     {
         assert(move.is_ok());
 
-        givesCheck = pos.gives_check(move);
-        capture    = pos.capture_stage(move);
+        capture = pos.capture_stage(move);
 
         moveCount++;
 
@@ -1815,11 +2126,15 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         if (!is_loss(bestValue))
         {
             // Futility pruning and moveCount pruning
-            if (!givesCheck && move.to_sq() != prevSq && !is_loss(futilityBase)
-                && move.type_of() != PROMOTION)
+            if (move.to_sq() != prevSq && !is_loss(futilityBase) && move.type_of() != PROMOTION)
             {
                 if (moveCount > 2)
+                {
+                    // All further moves except recaptures and promotions are
+                    // pruned here as well, as bestValue can only increase.
+                    mp.skip_non_recaptures(prevSq);
                     continue;
+                }
 
                 Value futilityValue = futilityBase + PieceValue[pos.piece_on(move.to_sq())];
 
@@ -1839,17 +2154,21 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
                 }
             }
 
-            // Skip non-captures
+            // Skip non-captures (once a parry against a hard king threat
+            // has been found, the remaining quiet parries are skipped)
             if (!capture)
+            {
+                mp.skip_quiet_moves();
                 continue;
+            }
 
             // Do not search moves with bad enough SEE values
-            if (!pos.see_ge(move, -74))
+            if (!pos.see_ge(move, -QsSee))
                 continue;
         }
 
         // Step 7. Make and search the move
-        do_move(pos, move, st, givesCheck, capture, ss);
+        do_move(pos, move, st, capture, ss);
 
         value = -qsearch<nodeType>(pos, ss + 1, -beta, -alpha);
         undo_move(pos, move);
@@ -1877,24 +2196,12 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         }
     }
 
-    // Step 9. Check for mate and stalemate
-    // All legal moves have been searched. A special case: if we are
-    // in check and no legal moves were found, it is checkmate.
-    if (!moveCount)
-    {
-        if (ss->inCheck)  // Checkmate!
-        {
-            assert(!MoveList<ALL>(pos).size());
-            return mated_in(ss->ply);  // Plies to mate from the root
-        }
+    if (bestMove)
+        ss->reply = bestMove;
 
-        // Only check for stalemate under specific conditions
-        Color us = pos.side_to_move();
-        if (!(pawn_single_push_bb(us, pos.pieces(us, PAWN)) & ~pos.pieces())
-            && !pos.non_pawn_material(us) && type_of(pos.captured_piece()) >= KNIGHT
-            && !MoveList<ALL>(pos).size())
-            bestValue = VALUE_DRAW;
-    }
+    // No parry against a hard king threat: we lose unless it is a stalemate
+    if (inHardThreat && !moveCount)
+        bestValue = has_piece_moves(pos) ? mated_in(ss->ply + 2) : mate_in(ss->ply + 1);
 
     if (!is_decisive(bestValue) && bestValue > beta)
         bestValue = (462 * bestValue + 562 * beta) / 1024;
@@ -1912,7 +2219,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 
 int Search::Worker::reduction(bool i, Depth d, int mn) const {
     int reductionScale = reductions[d] * reductions[mn];
-    return reductionScale + !i * reductionScale * 197 / 512 + 948;
+    return reductionScale + !i * reductionScale * LmrNotImproving / 512 + LmrBase;
 }
 
 // elapsed() returns the time elapsed since the search started. If the
@@ -1927,8 +2234,15 @@ TimePoint Search::Worker::elapsed() const {
 // Evaluate the current position of the game tree, from the point of view of
 // the side to move.
 Value Search::Worker::evaluate(const Position& pos) {
-    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable,
-                          optimism[pos.side_to_move()]);
+    Value v = Eval::evaluate(pos, optimism[pos.side_to_move()]);
+
+    // A standalone network overestimates the search score of the positions of the
+    // search tree on average; EvalBias compensates (not applied to the hand-crafted
+    // evaluation)
+    if (Eval::NNUE::is_loaded())
+        v += EvalBias;
+
+    return Endgames::evaluate(pos, v);
 }
 
 namespace {
@@ -1996,44 +2310,85 @@ void update_all_stats(const Position& pos,
     Piece                  movedPiece     = pos.moved_piece(bestMove);
     PieceType              capturedPiece;
 
-    int bonus =
-      std::min(133 * depth - 81, 1487) + 364 * (bestMove == ttMove) + (ss - 1)->statScore / 28;
-    int malus = std::min(968 * depth - 235, 2244);
+    int bonus = std::min(HistBonusMult * depth - HistBonusOffset, HistBonusMax)
+              + HistBonusTtMove * (bestMove == ttMove) + (ss - 1)->statScore / 28;
+    int malus = std::min(HistMalusMult * depth - HistMalusOffset, HistMalusMax);
 
     // Important: don't remove the cast to a 64-bit number else the multiplication
     // can overflow on 32-bit platforms which would change the bench signature
     bonus += int(bonus * u64(quietsSearched.size() + capturesSearched.size()) / 256);
 
+    update_duck_history(pos, workerThread, bestMove, bonus * HistDuckBonus / 1024);
+    ss->duckKiller = bestMove.duck_sq();
+
+    // Duck square history: bonus for the duck square of the best move, malus
+    // once for every other duck square that was tried
+    {
+        auto&    dsh   = workerThread.duckSquareHistory[pos.side_to_move()];
+        Bitboard tried = 0;
+        for (Move m : quietsSearched)
+            tried |= m.duck_sq();
+        for (Move m : capturesSearched)
+            tried |= m.duck_sq();
+        dsh[bestMove.duck_sq()] << bonus * HistDuckSqBonus / 1024;
+        tried &= ~square_bb(bestMove.duck_sq());
+        while (tried)
+            dsh[pop_lsb(tried)] << -malus * HistDuckSqMalus / 1024;
+    }
+
+    // The piece-move histories (main, low-ply, continuation and capture history)
+    // get one malus per distinct piece move, and none for the piece move of the
+    // best move: duck squares which failed with the same piece move as another
+    // move are no evidence against the piece move. The duck history is indexed
+    // by the duck square and gets a malus for every searched move.
+    u16  penalized[2 * SEARCHEDLIST_CAPACITY];
+    int  penalizedCnt = 0;
+    auto firstMalus   = [&](Move move) {
+        const u16 pm = move.piece_move();
+        if (pm == bestMove.piece_move()
+            || std::find(penalized, penalized + penalizedCnt, pm) != penalized + penalizedCnt)
+            return false;
+        penalized[penalizedCnt++] = pm;
+        return true;
+    };
+
     if (!pos.capture_stage(bestMove))
     {
-        update_quiet_histories(pos, ss, workerThread, bestMove, bonus * 899 / 1024);
+        update_quiet_histories(pos, ss, workerThread, bestMove, bonus * HistQuietBonus / 1024);
 
         // Decrease stats for all non-best quiet moves
-        int actualMalus = malus * 1159 / 1024;
+        int actualMalus = malus * HistQuietMalus / 1024;
         for (Move move : quietsSearched)
         {
-            actualMalus = actualMalus * 921 / 1024;
-            update_quiet_histories(pos, ss, workerThread, move, -actualMalus);
+            actualMalus = actualMalus * HistMalusDecay / 1024;
+            update_duck_history(pos, workerThread, move, -actualMalus * HistDuckMalus / 1024);
+            if (firstMalus(move))
+                update_quiet_histories(pos, ss, workerThread, move, -actualMalus);
         }
     }
     else
     {
         // Increase stats for the best move in case it was a capture move
         capturedPiece = type_of(pos.piece_on(bestMove.to_sq()));
-        captureHistory[movedPiece][bestMove.to_sq()][capturedPiece] << bonus * 1427 / 1024;
+        captureHistory[movedPiece][bestMove.to_sq()][capturedPiece]
+          << bonus * HistCaptureBonus / 1024;
     }
 
     // Extra penalty for a quiet early move that was not a TT move in
     // previous ply when it gets refuted.
     if (prevSq != SQ_NONE && ((ss - 1)->moveCount == 1 + (ss - 1)->ttHit) && !pos.captured_piece())
-        update_continuation_histories(ss - 1, pos.piece_on(prevSq), prevSq, -malus * 713 / 1024);
+        update_continuation_histories(ss - 1, pos.piece_on(prevSq), prevSq,
+                                      -malus * HistEarlyMalus / 1024);
 
     // Decrease stats for all non-best capture moves
     for (Move move : capturesSearched)
     {
+        update_duck_history(pos, workerThread, move, -malus * HistDuckMalus / 1024);
+        if (!firstMalus(move))
+            continue;
         movedPiece    = pos.moved_piece(move);
         capturedPiece = type_of(pos.piece_on(move.to_sq()));
-        captureHistory[movedPiece][move.to_sq()][capturedPiece] << -malus * 1489 / 1024;
+        captureHistory[movedPiece][move.to_sq()][capturedPiece] << -malus * HistCaptureMalus / 1024;
     }
 }
 
@@ -2050,10 +2405,6 @@ void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
 
     for (const auto [i, weight] : conthist_bonuses)
     {
-        // Only update the first 2 continuation histories if we are in check
-        if (ss->inCheck && i > 2)
-            break;
-
         if (((ss - i)->currentMove).is_ok())
         {
             auto& historyEntry = (*(ss - i)->continuationHistory)[pc][to];
@@ -2066,21 +2417,24 @@ void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
     }
 }
 
+// Updates the history of the duck placement of a move
+void update_duck_history(const Position& pos, Search::Worker& workerThread, Move move, int bonus) {
+    workerThread.duckHistory[pos.side_to_move()][move.to_sq()][move.duck_sq()] << bonus;
+}
+
 // Updates move sorting heuristics
 
 void update_quiet_histories(
   const Position& pos, Stack* ss, Search::Worker& workerThread, Move move, int bonus) {
 
     Color us = pos.side_to_move();
-    workerThread.mainHistory[us][move.raw()] << bonus;  // Untuned to prevent duplicate effort
+    workerThread.mainHistory[us][move.piece_move()]
+      << bonus;  // Untuned to prevent duplicate effort
 
     if (ss->ply < LOW_PLY_HISTORY_SIZE)
-        workerThread.lowPlyHistory[ss->ply][move.raw()] << bonus * 712 / 1024;
+        workerThread.lowPlyHistory[ss->ply][move.piece_move()] << bonus * 712 / 1024;
 
     update_continuation_histories(ss, pos.moved_piece(move), move.to_sq(), bonus * 750 / 1024);
-
-    workerThread.sharedHistory.pawn_entry(pos)[pos.moved_piece(move)][move.to_sq()]
-      << bonus * (bonus > -4 ? 1104 : 459) / 1024;
 }
 }
 
@@ -2155,147 +2509,6 @@ void SearchManager::check_time(Search::Worker& worker) {
         worker.threads.stop = true;
 }
 
-// Used to correct and extend PVs for moves that have a TB (but not a mate) score.
-// Keeps the search based PV for as long as it is verified to maintain the game
-// outcome, truncates afterwards. Finally, extends to mate the PV, providing a
-// possible continuation (but not a proven mating line).
-void syzygy_extend_pv(const OptionsMap&         options,
-                      const Search::LimitsType& limits,
-                      Position&                 pos,
-                      RootMove&                 rootMove,
-                      Value&                    v,
-                      const usize               multiPV) {
-
-    auto t_start      = std::chrono::steady_clock::now();
-    int  moveOverhead = int(options["Move Overhead"]);
-    bool rule50       = bool(options["Syzygy50MoveRule"]);
-
-    // Do not use more than moveOverhead / 2 ms, if time management is active.
-    // Under 'nodestime' the pos.do_move() calls come for free.
-    auto time_abort = [&t_start, &moveOverhead, &limits, &multiPV]() -> bool {
-        auto t_end = std::chrono::steady_clock::now();
-        return !limits.npmsec && limits.use_time_management()
-            && 2 * multiPV * std::chrono::duration<double, std::milli>(t_end - t_start).count()
-                 >= moveOverhead;
-    };
-
-    if (time_abort())
-        return;
-
-    std::list<StateInfo> sts;
-
-    // Step 0, do the rootMove, no correction allowed, as needed for MultiPV in TB
-    auto& stRoot = sts.emplace_back();
-    pos.do_move(rootMove.pv[0], stRoot);
-    int ply = 1;
-
-    // Step 1, walk the PV to the last position in TB with correct decisive score
-    while (usize(ply) < rootMove.pv.size())
-    {
-        Move& pvMove = rootMove.pv[ply];
-
-        RootMoves legalMoves;
-        for (const auto& m : MoveList<ALL>(pos))
-            legalMoves.emplace_back(m);
-
-        TB::Config config = TB::rank_root_moves(options, pos, legalMoves, false, time_abort);
-        RootMove&  rm     = *std::find(legalMoves.begin(), legalMoves.end(), pvMove);
-
-        if (legalMoves[0].tbRank != rm.tbRank)
-            break;
-
-        ply++;
-
-        auto& st = sts.emplace_back();
-        pos.do_move(pvMove, st);
-
-        // Do not allow for repetitions or drawing moves along the PV in TB regime
-        if (config.rootInTB && ((rule50 && pos.is_draw(ply)) || pos.is_repetition(ply)))
-        {
-            pos.undo_move(pvMove);
-            ply--;
-            break;
-        }
-
-        // Full PV shown will thus be validated and end in TB. If we cannot
-        // validate the full PV in time, we do not show it.
-        if (config.rootInTB && time_abort())
-            break;
-    }
-
-    // Resize the PV to the correct part
-    rootMove.pv.resize(ply);
-
-    // Step 2, now extend the PV to mate, as if the user explored syzygy-tables.info
-    // using top ranked moves (minimal DTZ), which gives optimal mates only for simple
-    // endgames e.g. KRvK.
-    while (!(rule50 && pos.is_draw(0)))
-    {
-        if (time_abort())
-            break;
-
-        RootMoves legalMoves;
-        for (const auto& m : MoveList<ALL>(pos))
-        {
-            auto&     rm = legalMoves.emplace_back(m);
-            StateInfo tmpSI;
-            pos.do_move(m, tmpSI);
-            // Give a score of each move to break DTZ ties restricting opponent
-            // mobility, but not giving the opponent a capture.
-            for (const auto& mOpp : MoveList<ALL>(pos))
-                rm.tbRank -= pos.capture(mOpp) ? 100 : 1;
-            pos.undo_move(m);
-        }
-
-        // Mate found
-        if (legalMoves.empty())
-            break;
-
-        // Sort moves according to their above assigned rank.
-        // This will break ties for moves with equal DTZ in rank_root_moves.
-        std::stable_sort(
-          legalMoves.begin(), legalMoves.end(),
-          [](const Search::RootMove& a, const Search::RootMove& b) { return a.tbRank > b.tbRank; });
-
-        // The winning side tries to minimize DTZ, the losing side maximizes it
-        TB::Config config = TB::rank_root_moves(options, pos, legalMoves, true, time_abort);
-
-        // If DTZ is not available we might not find a mate, so we bail out
-        if (!config.rootInTB || config.cardinality > 0)
-            break;
-
-        ply++;
-
-        Move& pvMove = legalMoves[0].pv[0];
-        rootMove.pv.push_back(pvMove);
-        auto& st = sts.emplace_back();
-        pos.do_move(pvMove, st);
-    }
-
-    // Finding a draw in this function is an exceptional case, that cannot happen when rule50 is false or
-    // during engine game play, since we have a winning score, and play correctly
-    // with TB support. However, it can be that a position is draw due to the 50 move
-    // rule if it has been reached on the board with a non-optimal 50 move counter
-    // (e.g. 8/8/6k1/3B4/3K4/4N3/8/8 w - - 54 106 ) which TB with dtz counter rounding
-    // cannot always correctly rank. See also
-    // https://github.com/official-stockfish/Stockfish/issues/5175#issuecomment-2058893495
-    // We adjust the score to match the found PV. Note that a TB loss score can be
-    // displayed if the engine did not find a drawing move yet, but eventually search
-    // will figure it out (e.g. 1kq5/q2r4/5K2/8/8/8/8/7Q w - - 96 1 )
-    if (pos.is_draw(0))
-        v = VALUE_DRAW;
-
-    // Undo the PV moves
-    for (usize i = rootMove.pv.size(); i > 0; --i)
-        pos.undo_move(rootMove.pv[i - 1]);
-
-    // Inform if we couldn't get a full extension in time
-    if (time_abort())
-        sync_cout
-          << "info string Syzygy based PV extension requires more time, increase Move Overhead as needed."
-          << sync_endl;
-}
-
 void SearchManager::output_pv(Search::Worker&           worker,
                               const ThreadPool&         threads,
                               const TranspositionTable& tt,
@@ -2305,7 +2518,6 @@ void SearchManager::output_pv(Search::Worker&           worker,
     auto&      rootMoves = worker.rootMoves;
     auto&      pos       = worker.rootPos;
     usize      multiPV   = std::min(usize(worker.options["MultiPV"]), rootMoves.size());
-    u64        tbHits    = threads.tb_hits() + (worker.tbConfig.rootInTB ? rootMoves.size() : 0);
 
     for (usize i = 0; i < multiPV; ++i)
     {
@@ -2319,15 +2531,6 @@ void SearchManager::output_pv(Search::Worker&           worker,
 
         if (v == -VALUE_INFINITE)
             v = VALUE_ZERO;
-
-        bool isTBScore = worker.tbConfig.rootInTB && !is_mate_or_mated(v);
-        v              = isTBScore ? rootMoves[i].tbScore : v;
-
-        // Potentially correct and extend the PV, and in exceptional cases v.
-        // Previous PVs have already been extended. Inexact flags indicate an unreliable PV.
-        if (is_decisive(v) && !is_mate_or_mated(v) && !usePreviousScore
-            && (!rootMoves[i].is_inexact() || isTBScore))
-            syzygy_extend_pv(worker.options, worker.limits, pos, rootMoves[i], v, multiPV);
 
         std::string pv;
         for (Move m : usePreviousScore ? rootMoves[i].previousPV : rootMoves[i].pv)
@@ -2353,15 +2556,14 @@ void SearchManager::output_pv(Search::Worker&           worker,
         info.score    = {v, pos};
         info.wdl      = wdl;
 
-        // TB and previous scores are exact, even though their flags may say otherwise
-        if (!(isTBScore || usePreviousScore))
+        // Previous scores are exact, even though their flags may say otherwise
+        if (!usePreviousScore)
             info.bound = bound;
 
         TimePoint time = std::max(TimePoint(1), tm.elapsed_time());
         info.timeMs    = time;
         info.nodes     = nodes;
         info.nps       = nodes * 1000 / time;
-        info.tbHits    = tbHits;
         info.pv        = pv;
         info.hashfull  = tt.hashfull();
 

@@ -31,27 +31,44 @@ namespace Stockfish::Benchmark {
 
 // Utility to verify move generation. All the leaf nodes up
 // to the given depth are generated and counted, and the sum is returned.
+// Moves are generated as piece moves which are then combined with all
+// possible duck squares, which keeps the move lists small.
 template<bool Root>
 u64 perft(Position& pos, Depth depth) {
 
     StateInfo st;
 
-    u64        cnt, nodes = 0;
-    const bool leaf = (depth == 2);
+    u64   cnt, nodes = 0;
+    Move  pieceMoves[MAX_PIECE_MOVES];
+    Move* last = generate_piece_moves<ALL>(pos, pieceMoves);
 
-    for (const auto& m : MoveList<ALL>(pos))
+    for (Move* pm = pieceMoves; pm != last; ++pm)
     {
-        if (Root && depth <= 1)
-            cnt = 1, nodes++;
-        else
+        Bitboard ducks = duck_squares(pos, *pm);
+
+        // At the last ply, only count the moves
+        if (!Root && depth <= 1)
         {
-            pos.do_move(m, st);
-            cnt = leaf ? MoveList<ALL>(pos).size() : perft<false>(pos, depth - 1);
-            nodes += cnt;
-            pos.undo_move(m);
+            nodes += popcount(ducks);
+            continue;
         }
-        if (Root)
-            sync_cout << UCIEngine::move(m, pos.is_chess960()) << ": " << cnt << sync_endl;
+
+        while (ducks)
+        {
+            const Move m = pm->with_duck(pop_lsb(ducks));
+
+            if (depth <= 1)
+                cnt = 1, nodes++;
+            else
+            {
+                pos.do_move(m, st);
+                cnt = perft<false>(pos, depth - 1);
+                nodes += cnt;
+                pos.undo_move(m);
+            }
+            if (Root)
+                sync_cout << UCIEngine::move(m, pos.is_chess960()) << ": " << cnt << sync_endl;
+        }
     }
     return nodes;
 }

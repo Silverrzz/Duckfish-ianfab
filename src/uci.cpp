@@ -85,7 +85,6 @@ void UCIEngine::init_search_update_listeners() {
       [this](const auto& i) { on_update_full(i, engine.get_options()["UCI_ShowWDL"]); });
     engine.set_on_start([]() {});
     engine.set_on_bestmove([](const auto& bm, const auto& p) { on_bestmove(bm, p); });
-    engine.set_on_verify_network([](const auto& s) { print_info_string(s); });
 }
 
 void UCIEngine::loop() {
@@ -157,24 +156,15 @@ void UCIEngine::loop() {
             engine.trace_eval();
         else if (token == "compiler")
             sync_cout << compiler_info() << sync_endl;
-        else if (token == "export_net")
-        {
-            std::optional<std::filesystem::path> file;
-            std::string                          filename;
-
-            if (is >> filename)
-                file = path_from_utf8(filename);
-
-            engine.save_network(file);
-        }
         else if (token == "--help" || token == "help" || token == "--license" || token == "license")
             sync_cout
-              << "\nStockfish is a powerful chess engine for playing and analyzing."
+              << "\nDuckfish is a duck chess engine derived from Stockfish."
                  "\nIt is released as free software licensed under the GNU GPLv3 License."
-                 "\nStockfish is normally used with a graphical user interface (GUI) and implements"
+                 "\nDuckfish is normally used with a graphical user interface (GUI) and implements"
                  "\nthe Universal Chess Interface (UCI) protocol to communicate with a GUI, an API, etc."
-                 "\nFor any further information, visit https://github.com/official-stockfish/Stockfish#readme"
-                 "\nor read the corresponding README.md and Copying.txt files distributed along with this program.\n"
+                 "\nMoves use the Fairy-Stockfish notation for duck chess, e.g. e2e4,e4d5 (the piece"
+                 "\nmove followed by the destination square and the square the duck is placed on)."
+                 "\nRead the corresponding README.md and Copying.txt files distributed along with this program.\n"
               << sync_endl;
         else if (!token.empty() && token[0] != '#')
             sync_cout << "Unknown command: '" << cmd << "'. Type help for more information."
@@ -325,7 +315,6 @@ void UCIEngine::benchmark(std::istream& args) {
     engine.set_on_iter([](const auto&) {});
     engine.set_on_update_no_moves([](const auto&) {});
     engine.set_on_bestmove([](const auto&, const auto&) {});
-    engine.set_on_verify_network([](const auto&) {});
 
     Benchmark::BenchmarkSetup setup = Benchmark::setup_benchmark(args);
 
@@ -354,7 +343,6 @@ void UCIEngine::benchmark(std::istream& args) {
 
             Search::LimitsType limits = parse_limits(is);
 
-            // Run with silenced network verification
             engine.go(limits);
             engine.wait_for_search_finished();
         }
@@ -420,7 +408,6 @@ void UCIEngine::benchmark(std::istream& args) {
 
             Search::LimitsType limits = parse_limits(is);
 
-            // Run with silenced network verification
             engine.go(limits);
             engine.wait_for_search_finished();
 
@@ -524,22 +511,12 @@ struct WinRateParams {
     double b;
 };
 
-WinRateParams win_rate_params(const Position& pos) {
+WinRateParams win_rate_params([[maybe_unused]] const Position& pos) {
 
-    int material = pos.count<PAWN>() + 3 * pos.count<KNIGHT>() + 3 * pos.count<BISHOP>()
-                 + 5 * pos.count<ROOK>() + 9 * pos.count<QUEEN>();
-
-    // The fitted model only uses data for material counts in [17, 78], and is anchored at count 58.
-    double m = std::clamp(material, 17, 78) / 58.0;
-
-    // Return a = p_a(material) and b = p_b(material), see github.com/official-stockfish/WDL_model
-    constexpr double as[] = {-142.72052667, 372.35176398, -340.71073572, 415.23490212};
-    constexpr double bs[] = {5.93832785, 15.61267078, -30.57816876, 69.63866711};
-
-    double a = (((as[0] * m + as[1]) * m + as[2]) * m) + as[3];
-    double b = (((bs[0] * m + bs[1]) * m + bs[2]) * m) + bs[3];
-
-    return {a, b};
+    // A simple, material independent model for duck chess: an advantage of
+    // one pawn (PawnValue) corresponds to a 50% win rate.
+    // TODO: fit the model to duck chess game statistics.
+    return {double(PawnValue), double(PawnValue) / 3.0};
 }
 
 // The win rate model is 1 / (1 + exp((a - eval) / b)), where a = p_a(material) and b = p_b(material).
@@ -598,6 +575,10 @@ std::string UCIEngine::square(Square s) {
     return std::string{char('a' + file_of(s)), char('1' + rank_of(s))};
 }
 
+// Converts a move to a string in the Fairy-Stockfish notation for duck chess:
+// the piece move in coordinate notation (g1f3, a7a8q, castling as e1g1 or e1h1
+// in Chess960 mode) followed by a comma and the destination square plus the
+// duck square, e.g. "e2e4,e4d5" or "a7a8q,a8b6".
 std::string UCIEngine::move(Move m, bool chess960) {
     if (m == Move::none())
         return "(none)";
@@ -616,7 +597,20 @@ std::string UCIEngine::move(Move m, bool chess960) {
     if (m.type_of() == PROMOTION)
         move += " pnbrqk"[m.promotion_type()];
 
+    move += "," + square(to) + square(m.duck_sq());
+
     return move;
+}
+
+// Alternative, shorter notation: piece move followed by '@' and the duck square
+std::string UCIEngine::move_short(Move m, bool chess960) {
+    std::string str = move(m, chess960);
+    auto        pos = str.find(',');
+
+    if (pos == std::string::npos)
+        return str;
+
+    return str.substr(0, pos) + "@" + square(m.duck_sq());
 }
 
 
@@ -630,9 +624,28 @@ std::string UCIEngine::to_lower(std::string str) {
 Move UCIEngine::to_move(const Position& pos, std::string str) {
     str = to_lower(str);
 
-    for (const auto& m : MoveList<ALL>(pos))
-        if (str == move(m, pos.is_chess960()))
-            return m;
+    // The move strings of a piece move only differ in the trailing duck square,
+    // so compare the piece moves first and check the duck square afterwards.
+    // This avoids formatting all (piece move, duck square) combinations, which
+    // makes long "position ... moves" commands slow.
+    if (str.size() < 2)
+        return Move::none();
+
+    const char df = str[str.size() - 2], dr = str[str.size() - 1];
+    if (df < 'a' || df > 'h' || dr < '1' || dr > '8')
+        return Move::none();
+
+    const Square duck = make_square(File(df - 'a'), Rank(dr - '1'));
+
+    Move  pieceMoves[MAX_PIECE_MOVES];
+    Move* last = generate_piece_moves<ALL>(pos, pieceMoves);
+
+    // Accept both "e2e4,e4d5" and "e2e4@d5"
+    for (const Move* it = pieceMoves; it != last; ++it)
+        for (const std::string& s :
+             {move(*it, pos.is_chess960()), move_short(*it, pos.is_chess960())})
+            if (s.size() == str.size() && str.compare(0, s.size() - 2, s, 0, s.size() - 2) == 0)
+                return duck_squares(pos, *it) & duck ? it->with_duck(duck) : Move::none();
 
     return Move::none();
 }
@@ -659,7 +672,6 @@ void UCIEngine::on_update_full(const Engine::InfoFull& info, bool showWDL) {
     ss << " nodes " << info.nodes        //
        << " nps " << info.nps            //
        << " hashfull " << info.hashfull  //
-       << " tbhits " << info.tbHits      //
        << " time " << info.timeMs        //
        << " pv " << info.pv;             //
 

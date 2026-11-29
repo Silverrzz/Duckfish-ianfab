@@ -34,7 +34,6 @@
 #include "history.h"
 #include "misc.h"
 #include "movegen.h"
-#include "syzygy/tbprobe.h"
 #include "uci.h"
 
 using std::string;
@@ -51,6 +50,7 @@ struct Keys {
     Key enpassant[FILE_NB];
     Key castling[CASTLING_RIGHT_NB];
     Key side, noPawns;
+    Key duck[SQUARE_NB];
 };
 
 constexpr Keys generate_keys() {
@@ -77,6 +77,8 @@ constexpr Keys generate_keys() {
         c = next();
     k.side    = next();
     k.noPawns = next();
+    for (auto& d : k.duck)
+        d = next();
     return k;
 }
 
@@ -87,6 +89,7 @@ constexpr auto& enpassant = keys.enpassant;
 constexpr auto& castling  = keys.castling;
 constexpr auto& side      = keys.side;
 constexpr auto& noPawns   = keys.noPawns;
+constexpr auto& duck      = keys.duck;
 
 // No combination of ep, castling and stm key components may cancel, so that a
 // matching piecePlacement and Zobrist key guarantee a unique position.
@@ -116,6 +119,7 @@ static_assert(
 namespace {
 
 constexpr std::string_view PieceToChar(" PNBRQK  pnbrqk");
+constexpr char             DuckChar = '*';
 
 static constexpr Piece Pieces[] = {W_PAWN, W_KNIGHT, W_BISHOP, W_ROOK, W_QUEEN, W_KING,
                                    B_PAWN, B_KNIGHT, B_BISHOP, B_ROOK, B_QUEEN, B_KING};
@@ -134,14 +138,6 @@ inline std::array<u8, 32> pack_pieces(const std::array<Piece, SQUARE_NB>& arr) {
     return p;
 }
 
-inline void swap_nibble(std::array<u8, 32>& p, Square s1, Square s2) {
-    int i1 = int(s1) & 31, sh1 = (int(s1) & 0x20) >> 3;
-    int i2 = int(s2) & 31, sh2 = (int(s2) & 0x20) >> 3;
-    int swap = ((p[i1] >> sh1) ^ (p[i2] >> sh2)) & 0xF;
-    p[i1] ^= swap << sh1;
-    p[i2] ^= swap << sh2;
-}
-
 }  // namespace
 
 
@@ -153,7 +149,10 @@ std::ostream& operator<<(std::ostream& os, const Position& pos) {
     for (Rank r = RANK_8;; --r)
     {
         for (File f = FILE_A; f <= FILE_H; ++f)
-            os << " | " << PieceToChar[pos.piece_on(make_square(f, r))];
+        {
+            const Square s = make_square(f, r);
+            os << " | " << (s == pos.duck_square() ? DuckChar : PieceToChar[pos.piece_on(s)]);
+        }
 
         os << " | " << (1 + r) << "\n +---+---+---+---+---+---+---+---+\n";
 
@@ -163,78 +162,13 @@ std::ostream& operator<<(std::ostream& os, const Position& pos) {
 
     os << "   a   b   c   d   e   f   g   h\n"
        << "\nFen: " << pos.fen() << "\nKey: " << std::hex << std::uppercase << std::setfill('0')
-       << std::setw(16) << pos.key() << std::setfill(' ') << std::dec << "\nCheckers: ";
-
-    for (Bitboard b = pos.checkers(); b;)
-        os << UCIEngine::square(pop_lsb(b)) << " ";
-
-    if (Tablebases::MaxCardinality >= popcount(pos.pieces()) && !pos.can_castle(ANY_CASTLING))
-    {
-        StateInfo st;
-
-        Position p;
-        p.set(pos.fen(), pos.is_chess960(), &st);
-        Tablebases::ProbeState s1, s2;
-        Tablebases::WDLScore   wdl = Tablebases::probe_wdl(p, &s1);
-        int                    dtz = Tablebases::probe_dtz(p, &s2);
-        os << "\nTablebases WDL: " << std::setw(4) << wdl << " (" << s1 << ")"
-           << "\nTablebases DTZ: " << std::setw(4) << dtz << " (" << s2 << ")";
-    }
+       << std::setw(16) << pos.key() << std::setfill(' ') << std::dec << "\nDuck: "
+       << (pos.duck_square() == SQ_NONE ? std::string("none")
+                                        : UCIEngine::square(pos.duck_square()));
 
     return os;
 }
 
-
-// Implements Marcel van Kervinck's cuckoo algorithm to detect repetition of positions
-// for 3-fold repetition draws. The algorithm uses two hash tables with Zobrist hashes
-// to allow fast detection of recurring positions. For details see:
-// http://web.archive.org/web/20201107002606/https://marcelk.net/2013-04-06/paper/upcoming-rep-v2.pdf
-
-// First and second hash functions for indexing the cuckoo tables
-constexpr int H1(Key h) { return h & 0x1fff; }
-constexpr int H2(Key h) { return (h >> 16) & 0x1fff; }
-
-// constexpr-generated cuckoo tables with Zobrist hashes of valid reversible
-// moves, and the moves themselves.
-struct CuckooTables {
-    std::array<Key, 8192>  keys;
-    std::array<Move, 8192> moves;
-    int                    count;
-};
-
-constexpr CuckooTables generate_cuckoo() {
-    std::array<Key, 8192>  c{};
-    std::array<Move, 8192> m{};
-    int                    count = 0;
-    for (Piece pc : Pieces)
-        for (Square s1 = SQ_A1; s1 <= SQ_H8; ++s1)
-            for (Square s2 = Square(s1 + 1); s2 <= SQ_H8; ++s2)
-                // only non-pawn moves are reversible relocations; note that
-                // PseudoAttacks puns slots 0-1 for the pawn-by-color attacks
-                if (type_of(pc) != PAWN && (PseudoAttacks[type_of(pc)][s1] & s2))
-                {
-                    Move move = Move(s1, s2);
-                    Key  key  = Zobrist::psq[pc][s1] ^ Zobrist::psq[pc][s2] ^ Zobrist::side;
-                    int  i    = H1(key);
-                    while (true)
-                    {
-                        swap_constexpr(c[i], key);
-                        swap_constexpr(m[i], move);
-                        if (move == Move::none())  // Arrived at empty slot?
-                            break;
-                        i = (i == H1(key)) ? H2(key) : H1(key);  // Push victim to alternative slot
-                    }
-                    count++;
-                }
-    return {c, m, count};
-}
-
-constexpr CuckooTables cuckooTables = generate_cuckoo();
-
-static_assert(cuckooTables.count == 3668, "cuckoo table insertion count must be stable");
-
-constexpr auto& cuckoo     = cuckooTables.keys;
-constexpr auto& cuckooMove = cuckooTables.moves;
 
 // Initializes the position object with the given FEN string.
 // The FEN string is strictly validated; if it is invalid or inconsistent,
@@ -251,9 +185,9 @@ Position::set(const string& fenStr, bool isChess960, StateInfo* si) {
       square are described from file A through file H. Following the Standard
       Algebraic Notation (SAN), each piece is identified by a single letter taken
       from the standard English names. White pieces are designated using upper-case
-      letters ("PNBRQK") whilst Black uses lowercase ("pnbrqk"). Blank squares are
-      noted using digits 1 through 8 (the number of blank squares), and "/"
-      separates ranks.
+      letters ("PNBRQK") whilst Black uses lowercase ("pnbrqk"). The duck is
+      designated with "*" (as in Fairy-Stockfish). Blank squares are noted using
+      digits 1 through 8 (the number of blank squares), and "/" separates ranks.
 
    2) Active color. "w" means white moves next, "b" means black.
 
@@ -281,7 +215,8 @@ Position::set(const string& fenStr, bool isChess960, StateInfo* si) {
 
     std::memset(reinterpret_cast<char*>(this), 0, sizeof(Position));
     std::memset(si, 0, sizeof(StateInfo));
-    st = si;
+    st             = si;
+    st->duckSquare = SQ_NONE;
 
     ss >> std::noskipws;
 
@@ -320,13 +255,25 @@ Position::set(const string& fenStr, bool isChess960, StateInfo* si) {
             if (rank < RANK_1)
                 return PositionSetError("Invalid FEN. Invalid rank reached.");
         }
+        else if (token == DuckChar)
+        {
+            if (file >= FILE_NB)
+                return PositionSetError("Invalid FEN. Invalid file reached.");
+
+            if (st->duckSquare != SQ_NONE)
+                return PositionSetError("Invalid FEN. More than one duck on the board.");
+
+            place_duck(make_square(File(file), Rank(rank)));
+
+            ++file;
+        }
         else
         {
             if (file >= FILE_NB)
                 return PositionSetError("Invalid FEN. Invalid file reached.");
 
             const usize idx = PieceToChar.find(token);
-            if (idx == string::npos)
+            if (idx == string::npos || token == ' ')
                 return PositionSetError(std::string("Invalid FEN. Invalid piece: ")
                                         + std::string(1, token));
 
@@ -346,7 +293,9 @@ Position::set(const string& fenStr, bool isChess960, StateInfo* si) {
     if (pieces(PAWN) & (Rank1BB | Rank8BB))
         return PositionSetError("Unsupported position. Pawns on the first or eighth rank.");
 
-    if (count<KING>(WHITE) != 1 || count<KING>(BLACK) != 1)
+    // A missing king means that it has been captured and the game is over.
+    // Such terminal positions are accepted, no moves are generated for them.
+    if (count<KING>(WHITE) > 1 || count<KING>(BLACK) > 1 || !pieces(KING))
         return PositionSetError("Unsupported position. Incorrect number of kings.");
 
     for (Color c : {WHITE, BLACK})
@@ -433,8 +382,9 @@ Position::set(const string& fenStr, bool isChess960, StateInfo* si) {
                 rsq = rsqCandidate;
 
             // If the castling rights are available the king must always be between files 2 and 7 inclusive.
-            Square sq = square<KING>(c);
-            if (relative_rank(c, sq) == RANK_1 && file_of(sq) >= FILE_B && file_of(sq) <= FILE_G)
+            Square sq = count<KING>(c) ? square<KING>(c) : SQ_NONE;
+            if (sq != SQ_NONE && relative_rank(c, sq) == RANK_1 && file_of(sq) >= FILE_B
+                && file_of(sq) <= FILE_G)
                 ksq = sq;
         }
         else
@@ -448,9 +398,9 @@ Position::set(const string& fenStr, bool isChess960, StateInfo* si) {
 
     // 4. En passant square.
     // Ignore if square is invalid or not on side to move relative rank 6.
-    bool          legalEP = false;
-    unsigned char col     = '-', row;
+    unsigned char col = '-', row;
     ss >> col;
+    st->epSquare = SQ_NONE;
     if (col != '-')
     {
         if (!(ss >> row))
@@ -458,36 +408,28 @@ Position::set(const string& fenStr, bool isChess960, StateInfo* si) {
 
         if ((col >= 'a' && col <= 'h') && (row == (sideToMove == WHITE ? '6' : '3')))
         {
-            st->epSquare = make_square(File(col - 'a'), Rank(row - '1'));
+            const Square epSq = make_square(File(col - 'a'), Rank(row - '1'));
 
-            Bitboard pawns = attacks_bb(PAWN, st->epSquare, ~sideToMove) & pieces(sideToMove, PAWN);
-            Bitboard target = (pieces(~sideToMove, PAWN) & (st->epSquare + pawn_push(~sideToMove)));
-            Bitboard occ    = pieces() ^ target ^ st->epSquare;
+            Bitboard pawns  = attacks_bb(PAWN, epSq, ~sideToMove) & pieces(sideToMove, PAWN);
+            Bitboard target = (pieces(~sideToMove, PAWN) & (epSq + pawn_push(~sideToMove)));
 
             // En passant square will be considered only if
             // a) side to move have a pawn threatening epSquare
             // b) there is an enemy pawn in front of epSquare
-            // c) there is no piece on epSquare or behind epSquare
-            const bool enpassant =
-              pawns && target
-              && !(pieces() & (st->epSquare | (st->epSquare + pawn_push(sideToMove))));
-
-            // If no pawn can execute the en passant capture without leaving the king in check, don't record the epSquare
-            while (enpassant && pawns && !legalEP)
-                legalEP = !(attackers_to(square<KING>(sideToMove), occ ^ pop_lsb(pawns))
-                            & pieces(~sideToMove) & ~target);
+            // c) there is no piece (or the duck) on epSquare and no piece behind
+            //    epSquare (the duck may have been placed on the pawn's origin square)
+            // In duck chess there are no pins, so the capture is then always legal.
+            if (pawns && target && empty(epSq)
+                && !((pieces(WHITE) | pieces(BLACK)) & (epSq + pawn_push(sideToMove))))
+                st->epSquare = epSq;
         }
         else
             return PositionSetError("Invalid FEN. Invalid en-passant square.");
     }
 
-    if (!legalEP)
-        st->epSquare = SQ_NONE;
-
     // 5-6. Halfmove clock and fullmove number
     ss >> std::skipws >> st->rule50 >> gamePly;
 
-    // Normally values larger than 99 would be pointless but we do support ignoring 50 move rule for TB purposes.
     // Limit at 2**15 as it's used multiplicatively with position evaluation during search.
     if (st->rule50 < 0 || st->rule50 > 32767)
         return PositionSetError("Unsupported position. Rule50 counter out of range.");
@@ -501,9 +443,6 @@ Position::set(const string& fenStr, bool isChess960, StateInfo* si) {
 
     chess960 = isChess960;
     set_state();
-
-    if (attackers_to(square<KING>(~sideToMove)) & pieces(sideToMove))
-        return PositionSetError("Unsupported position. King can be captured.");
 
     assert(pos_is_ok());
 
@@ -530,30 +469,25 @@ void Position::set_castling_right(Color c, Square rfrom) {
 }
 
 
-// Sets pinners and where stm can give check. Squares threatened by ~stm are
-// computed lazily by compute_threats().
-void Position::set_extra_bitboards() const {
+// Puts the duck on the given square (removing it from its old square, if any).
+// Does not update the hash key.
+void Position::place_duck(Square s) {
 
-    update_slider_blockers(WHITE);
-    update_slider_blockers(BLACK);
+    if (st->duckSquare != SQ_NONE)
+        byTypeBB[ALL_PIECES] ^= st->duckSquare;
 
-    Square ksq                              = square<KING>(~sideToMove);
-    const auto [bishopAttacks, rookAttacks] = both_attacks_bb(ksq, pieces());
+    st->duckSquare = s;
 
-    st->checkSquares[PAWN]   = attacks_bb(PAWN, ksq, ~sideToMove);
-    st->checkSquares[KNIGHT] = attacks_bb(KNIGHT, ksq);
-    st->checkSquares[BISHOP] = bishopAttacks;
-    st->checkSquares[ROOK]   = rookAttacks;
-    st->checkSquares[QUEEN]  = st->checkSquares[BISHOP] | st->checkSquares[ROOK];
-    st->checkSquares[KING]   = 0;
-
-    st->threats[ALL_PIECES] = 0;
+    if (s != SQ_NONE)
+        byTypeBB[ALL_PIECES] |= s;
 }
 
 
+// Computes the squares attacked by the side not to move, lazily called by
+// threats_by(). Slider attacks see through our own king.
 void Position::compute_threats() const {
 
-    Bitboard occ            = pieces() ^ square<KING>(sideToMove);
+    Bitboard occ            = pieces() ^ pieces(sideToMove, KING);
     st->threats[ALL_PIECES] = st->threats[PAWN]    = xattacks_by(PAWN, ~sideToMove, occ);
     st->threats[ALL_PIECES] |= st->threats[KNIGHT] = xattacks_by(KNIGHT, ~sideToMove, occ);
     st->threats[ALL_PIECES] |= st->threats[BISHOP] = xattacks_by(BISHOP, ~sideToMove, occ);
@@ -573,11 +507,9 @@ void Position::set_state() const {
     st->nonPawnKey[WHITE] = st->nonPawnKey[BLACK] = 0;
     st->pawnKey                                   = Zobrist::noPawns;
     st->nonPawnMaterial[WHITE] = st->nonPawnMaterial[BLACK] = VALUE_ZERO;
-    st->checkersBB = attackers_to(square<KING>(sideToMove)) & pieces(~sideToMove);
+    st->threats[ALL_PIECES]                                 = 0;
 
-    set_extra_bitboards();
-
-    for (Bitboard b = pieces(); b;)
+    for (Bitboard b = pieces(WHITE) | pieces(BLACK); b;)
     {
         Square s  = pop_lsb(b);
         Piece  pc = piece_on(s);
@@ -603,6 +535,9 @@ void Position::set_state() const {
     if (st->epSquare != SQ_NONE)
         st->key ^= Zobrist::enpassant[file_of(st->epSquare)];
 
+    if (st->duckSquare != SQ_NONE)
+        st->key ^= Zobrist::duck[st->duckSquare];
+
     if (sideToMove == BLACK)
         st->key ^= Zobrist::side;
 
@@ -621,29 +556,8 @@ Key Position::compute_material_key() const {
 }
 
 
-// Overload to initialize the position object with the given endgame code string
-// like "KBPKN". It's mainly a helper to get the material key out of an endgame code.
-std::optional<PositionSetError> Position::set(const string& code, Color c, StateInfo* si) {
-
-    assert(code[0] == 'K');
-
-    string sides[] = {code.substr(code.find('K', 1)),                                // Weak
-                      code.substr(0, std::min(code.find('v'), code.find('K', 1)))};  // Strong
-
-    assert(sides[0].length() > 0 && sides[0].length() < 8);
-    assert(sides[1].length() > 0 && sides[1].length() < 8);
-
-    std::transform(sides[c].begin(), sides[c].end(), sides[c].begin(), tolower);
-
-    string fenStr = "8/" + sides[0] + char(8 - sides[0].length() + '0') + "/8/8/8/8/" + sides[1]
-                  + char(8 - sides[1].length() + '0') + "/8 w - - 0 10";
-
-    return set(fenStr, false, si);
-}
-
-
 // Returns a FEN representation of the position. In case of
-// Chess960 the Shredder-FEN notation is used. This is mainly a debugging function.
+// Chess960 the Shredder-FEN notation is used. The duck is written as "*".
 string Position::fen() const {
 
     int                emptyCnt;
@@ -660,7 +574,10 @@ string Position::fen() const {
                 ss << emptyCnt;
 
             if (f <= FILE_H)
-                ss << PieceToChar[piece_on(make_square(f, r))];
+            {
+                const Square s = make_square(f, r);
+                ss << (s == duck_square() ? DuckChar : PieceToChar[piece_on(s)]);
+            }
         }
 
         if (r == RANK_1)
@@ -691,39 +608,10 @@ string Position::fen() const {
     return ss.str();
 }
 
-// Calculates st->blockersForKing[c] and st->pinners[~c],
-// which store respectively the pieces preventing king of color c from being in check
-// and the slider pieces of color ~c pinning pieces of color c to the king.
-void Position::update_slider_blockers(Color c) const {
-
-    Square ksq = square<KING>(c);
-
-    st->blockersForKing[c] = 0;
-    st->pinners[~c]        = 0;
-
-    // Snipers are sliders that attack 's' when a piece and other snipers are removed
-    Bitboard snipers = ((attacks_bb(ROOK, ksq) & pieces(QUEEN, ROOK))
-                        | (attacks_bb(BISHOP, ksq) & pieces(QUEEN, BISHOP)))
-                     & pieces(~c);
-    Bitboard occupancy = pieces() ^ snipers;
-
-    while (snipers)
-    {
-        Square   sniperSq = pop_lsb(snipers);
-        Bitboard b        = between_bb(ksq, sniperSq) & occupancy;
-
-        if (b && !more_than_one(b))
-        {
-            st->blockersForKing[c] |= b;
-            if (b & pieces(c))
-                st->pinners[~c] |= sniperSq;
-        }
-    }
-}
-
 
 // Computes a bitboard of all pieces which attack a given square.
-// Slider attacks use the occupied bitboard to indicate occupancy.
+// Slider attacks use the occupied bitboard to indicate occupancy
+// (which normally includes the duck).
 Bitboard Position::attackers_to(Square s, Bitboard occupied) const {
 
     const auto [bishopAttacks, rookAttacks] = both_attacks_bb(s, occupied);
@@ -734,119 +622,222 @@ Bitboard Position::attackers_to(Square s, Bitboard occupied) const {
          | (attacks_bb(KNIGHT, s) & pieces(KNIGHT)) | (attacks_bb(KING, s) & pieces(KING));
 }
 
-// Takes a random move and tests whether the move is legal. It is used to validate moves
-// from TT that can be corrupted due to SMP concurrent access or hash position key aliasing.
+
+namespace {
+
+// Level of an attack by `attackers` (non-empty) on the king on ksq, where
+// `nonSliders` are the pawns, knights and king among the attackers and `duck`
+// is the square the duck has to leave.
+CheckLevel
+attack_level(Square ksq, Bitboard attackers, Bitboard nonSliders, Bitboard occupied, Square duck) {
+
+    if (more_than_one(attackers) || nonSliders)
+        return HARD_CHECK;
+
+    const Square   s           = lsb(attackers);
+    const Bitboard rookAttacks = attacks_bb(ROOK, ksq, occupied);
+    Bitboard       blocks      = (rookAttacks & s)
+                                 ? rookAttacks & attacks_bb(ROOK, s, occupied)
+                                 : attacks_bb(BISHOP, ksq, occupied) & attacks_bb(BISHOP, s, occupied);
+
+    if (duck != SQ_NONE)
+        blocks &= ~square_bb(duck);
+
+    return blocks ? SOFT_CHECK : HARD_CHECK;
+}
+
+}  // namespace
+
+// Returns the pseudo-check level of the side to move.
+CheckLevel Position::check_level() const {
+
+    const Bitboard attackers = king_attackers();
+    if (!attackers)
+        return NO_CHECK;
+
+    return attack_level(square<KING>(sideToMove), attackers, attackers & pieces(PAWN, KNIGHT, KING),
+                        pieces() ^ duck(), duck_square());
+}
+
+// Returns the pseudo-check level of the opponent after the (pseudo-legal) move m
+// with the duck on `duck` (SQ_NONE: duck square unknown), i.e. the check level
+// of the next position, without doing the move.
+CheckLevel Position::gives_check(Move m, Square duckSq) const {
+
+    const Color us = sideToMove;
+
+    if (!pieces(~us, KING))
+        return NO_CHECK;
+
+    const Square ksq  = square<KING>(~us);
+    const Square from = m.from_sq();
+    Square       to   = m.to_sq();
+    PieceType    pt   = type_of(piece_on(from));
+
+    Bitboard occupied = (pieces() ^ duck() ^ from) | to;
+    Bitboard pawns    = pieces(us, PAWN);
+    Bitboard knights  = pieces(us, KNIGHT);
+    Bitboard bishops  = pieces(us, BISHOP, QUEEN);
+    Bitboard rooks    = pieces(us, ROOK, QUEEN);
+    Bitboard kings    = pieces(us, KING);
+
+    if (m.type_of() == CASTLING)
+    {
+        const Square kto = relative_square(us, to > from ? SQ_G1 : SQ_C1);
+        const Square rto = relative_square(us, to > from ? SQ_F1 : SQ_D1);
+        occupied         = (occupied ^ to) | kto | rto;
+        rooks            = (rooks ^ to) | rto;
+        kings            = (kings ^ from) | kto;
+    }
+    else
+    {
+        if (m.type_of() == EN_PASSANT)
+            occupied ^= to - pawn_push(us);
+
+        if (m.type_of() == PROMOTION)
+        {
+            pawns ^= from;
+            pt = m.promotion_type();
+        }
+        else
+            (pt == PAWN     ? pawns
+             : pt == KNIGHT ? knights
+             : pt == BISHOP ? bishops
+             : pt == ROOK   ? rooks
+             : pt == QUEEN  ? rooks
+                            : kings) ^= from;
+
+        Bitboard& dest = pt == PAWN   ? pawns
+                       : pt == KNIGHT ? knights
+                       : pt == BISHOP ? bishops
+                       : pt == ROOK   ? rooks
+                       : pt == QUEEN  ? rooks
+                                      : kings;
+        dest |= to;
+        if (pt == QUEEN)
+        {
+            if (m.type_of() != PROMOTION)
+                bishops ^= from;
+            bishops |= to;
+        }
+        // A capture removes an enemy piece, our sets are not affected
+    }
+
+    const Bitboard nonSliders = (attacks_bb(PAWN, ksq, ~us) & pawns)
+                              | (attacks_bb(KNIGHT, ksq) & knights)
+                              | (attacks_bb(KING, ksq) & kings);
+    const Bitboard attackers = nonSliders | (attacks_bb(ROOK, ksq, occupied) & rooks)
+                             | (attacks_bb(BISHOP, ksq, occupied) & bishops);
+
+    if (!attackers)
+        return NO_CHECK;
+
+    return attack_level(ksq, attackers, nonSliders, occupied, duckSq);
+}
+
+
+// Tests whether a random move is legal. It is used to validate moves from the
+// TT that can be corrupted due to SMP concurrent access or hash position key
+// aliasing. As there is no check in duck chess, every pseudo-legal move is
+// legal, provided the duck is placed on a square that is empty after the piece
+// move (the duck must move, so it cannot stay on its current square).
 bool Position::legal(Move m) const {
 
-    Color  us   = sideToMove;
-    Square from = m.from_sq();
-    Square to   = m.to_sq();
-    Piece  pc   = moved_piece(m);
+    if (!m.is_ok())
+        return false;
 
-    // Use a slower but simpler function for uncommon cases
-    if (m.type_of() != NORMAL)
-        return MoveList<ALL>(*this).contains(m);
+    const Color  us   = sideToMove;
+    const Square from = m.from_sq();
+    const Square to   = m.to_sq();
+    const Square duck = m.duck_sq();
+    const Piece  pc   = moved_piece(m);
 
-    // Is not a promotion, so the promotion piece must be empty
-    assert(m.promotion_type() - KNIGHT == NO_PIECE_TYPE);
+    // The game is over if one of the kings has been captured
+    if (!has_king(us) || !has_king(~us))
+        return false;
 
     // If the 'from' square is not occupied by a piece belonging to the side to
     // move, the move is obviously not legal.
     if (pc == NO_PIECE || color_of(pc) != us)
         return false;
 
-    // The destination square cannot be occupied by a friendly piece
-    if (pieces(us) & to)
-        return false;
-
-    // Handle the special case of a pawn move
-    if (type_of(pc) == PAWN)
-    {
-        // We have already handled promotion moves, so destination cannot be on the 8th/1st rank
-        if ((Rank8BB | Rank1BB) & to)
-            return false;
-
-        // Check if it's a valid capture, single push, or double push
-        const bool isCapture    = bool(attacks_bb(PAWN, from, us) & pieces(~us) & to);
-        const bool isSinglePush = (from + pawn_push(us) == to) && empty(to);
-        const bool isDoublePush = (from + 2 * pawn_push(us) == to)
-                               && (relative_rank(us, from) == RANK_2) && empty(to)
-                               && empty(to - pawn_push(us));
-
-        if (!(isCapture || isSinglePush || isDoublePush))
-            return false;
-    }
-    else if (!(attacks_bb(type_of(pc), from, pieces()) & to))
-        return false;
-
-
-    if (type_of(pc) != KING)
-    {
-        if (checkers())
-        {
-            // In double check, only a king move can evade
-            if (more_than_one(checkers()))
-                return false;
-
-            // The move must block the check or capture the checker
-            if (!(between_bb(square<KING>(us), lsb(checkers())) & to))
-                return false;
-        }
-        // When not in check, a non-king move is legal if and only if it is not pinned
-        // or it is moving along the ray towards or away from the king.
-        return !(blockers_for_king(us) & from) || line_bb(from, to) & pieces(us, KING);
-    }
-    else
-        // If the moving piece is a king, check whether the destination square is
-        // attacked by the opponent.
-        return !(to & threats_by(ALL_PIECES));
-}
-
-
-// Tests whether a legal move gives a check
-bool Position::gives_check(Move m) const {
-
-    assert(m.is_ok());
-    assert(color_of(moved_piece(m)) == sideToMove);
-
-    Square from = m.from_sq();
-    Square to   = m.to_sq();
-
-    // Is there a direct check?
-    if (check_squares(type_of(piece_on(from))) & to)
-        return true;
-
-    // Is there a discovered check?
-    if (blockers_for_king(~sideToMove) & from)
-        return !(line_bb(from, to) & pieces(~sideToMove, KING)) || m.type_of() == CASTLING;
+    // Occupancy after the piece move (but before the duck is moved)
+    Bitboard occAfter;
 
     switch (m.type_of())
     {
-    case NORMAL :
-        return false;
+    case CASTLING : {
+        if (type_of(pc) != KING || piece_on(to) != make_piece(us, ROOK))
+            return false;
 
-    case PROMOTION :
-        return attacks_bb(m.promotion_type(), to, pieces() ^ from) & pieces(~sideToMove, KING);
+        const CastlingRights cr = us & (to > from ? KING_SIDE : QUEEN_SIDE);
+        if (!can_castle(cr) || castling_rook_square(cr) != to || castling_impeded(cr))
+            return false;
 
-    // En passant capture with check? We have already handled the case of direct
-    // checks and ordinary discovered check, so the only case we need to handle
-    // is the unusual case of a discovered check through the captured pawn.
+        const Square kto = relative_square(us, cr & KING_SIDE ? SQ_G1 : SQ_C1);
+        const Square rto = relative_square(us, cr & KING_SIDE ? SQ_F1 : SQ_D1);
+        occAfter         = (pieces() ^ from ^ to) | kto | rto;
+        break;
+    }
+
     case EN_PASSANT : {
-        Square   capsq                          = make_square(file_of(to), rank_of(from));
-        Bitboard b                              = (pieces() ^ from ^ capsq) | to;
-        const auto [bishopAttacks, rookAttacks] = both_attacks_bb(square<KING>(~sideToMove), b);
+        if (type_of(pc) != PAWN || to != ep_square() || !(attacks_bb(PAWN, from, us) & to))
+            return false;
 
-        return (rookAttacks & pieces(sideToMove, QUEEN, ROOK))
-             | (bishopAttacks & pieces(sideToMove, QUEEN, BISHOP));
+        occAfter = (pieces() ^ from ^ (to - pawn_push(us))) | to;
+        break;
     }
-    default :  //CASTLING
-    {
-        // Castling is encoded as 'king captures the rook'
-        Square rto = relative_square(sideToMove, to > from ? SQ_F1 : SQ_D1);
 
-        return check_squares(ROOK) & rto;
+    case PROMOTION : {
+        if (type_of(pc) != PAWN || relative_rank(us, to) != RANK_8)
+            return false;
+
+        const bool isCapture = bool(attacks_bb(PAWN, from, us) & pieces(~us) & to);
+        const bool isPush    = from + pawn_push(us) == to && empty(to);
+
+        if (!isCapture && !isPush)
+            return false;
+
+        occAfter = (pieces() ^ from) | to;
+        break;
+    }
+
+    default : {  // NORMAL
+        // Is not a promotion, so the promotion piece must be empty
+        if (m.promotion_type() != KNIGHT)
+            return false;
+
+        // The destination square must be empty or occupied by an enemy piece
+        if (!((pieces(~us) | ~pieces()) & to))
+            return false;
+
+        if (type_of(pc) == PAWN)
+        {
+            // Promotion moves are handled above, so destination cannot be on the 8th/1st rank
+            if ((Rank8BB | Rank1BB) & to)
+                return false;
+
+            // Check if it's a valid capture, single push, or double push
+            const bool isCapture    = bool(attacks_bb(PAWN, from, us) & pieces(~us) & to);
+            const bool isSinglePush = (from + pawn_push(us) == to) && empty(to);
+            const bool isDoublePush = (from + 2 * pawn_push(us) == to)
+                                   && (relative_rank(us, from) == RANK_2) && empty(to)
+                                   && empty(to - pawn_push(us));
+
+            if (!(isCapture || isSinglePush || isDoublePush))
+                return false;
+        }
+        else if (!(attacks_bb(type_of(pc), from, pieces()) & to))
+            return false;
+
+        occAfter = (pieces() ^ from) | to;
+        break;
     }
     }
+
+    // The duck must be placed on a square that is empty after the piece move.
+    // Note that occAfter still contains the current duck square.
+    return !(occAfter & duck);
 }
 
 
@@ -854,8 +845,7 @@ bool Position::gives_check(Move m) const {
 // to a StateInfo object. The move is assumed to be legal.
 // If a pointer to the shared histories is passed, their entries for the
 // new position will be prefetched.
-void Position::do_move(
-  Move m, StateInfo& newSt, bool givesCheck, Dirties& dirties, const SharedHistories* history) {
+void Position::do_move(Move m, StateInfo& newSt, const SharedHistories* history) {
 
     assert(m.is_ok());
     assert(&newSt != st);
@@ -869,18 +859,15 @@ void Position::do_move(
     newSt.previous = st;
     st             = &newSt;
 
+    Eval::NNUE::DirtyPieces& dp = st->dirty;
+    st->accumulator.computed    = false;
+    dp.count                    = 1;
+
     // Increment ply counters. In particular, rule50 will be reset to zero later on
     // in case of a capture or a pawn move.
     ++gamePly;
     ++st->rule50;
     ++st->pliesFromNull;
-
-    auto& dpps = dirties.dirtyPawnPairs;
-    auto& dts  = dirties.dirtyThreats;
-    auto& dp   = dirties.dirtyPiece;
-
-    dpps.before[WHITE] = pieces(WHITE, PAWN);
-    dpps.before[BLACK] = pieces(BLACK, PAWN);
 
     Color  us       = sideToMove;
     Color  them     = ~us;
@@ -889,14 +876,8 @@ void Position::do_move(
     Piece  pc       = piece_on(from);
     Piece  captured = m.type_of() == EN_PASSANT ? make_piece(them, PAWN) : piece_on(to);
 
-    dp.pc     = pc;
-    dp.from   = from;
-    dp.to     = to;
-    dp.add_sq = SQ_NONE;
-
     assert(color_of(pc) == us);
     assert(captured == NO_PIECE || color_of(captured) == (m.type_of() != CASTLING ? them : us));
-    assert(type_of(captured) != KING);
 
     if (m.type_of() == CASTLING)
     {
@@ -904,7 +885,15 @@ void Position::do_move(
         assert(captured == make_piece(us, ROOK));
 
         Square rfrom, rto;
-        do_castling<true>(us, from, to, rfrom, rto, &dts, &dp);
+        do_castling<true>(us, from, to, rfrom, rto);
+
+        dp.count    = 2;
+        dp.piece[0] = pc;
+        dp.from[0]  = from;
+        dp.to[0]    = to;
+        dp.piece[1] = captured;
+        dp.from[1]  = rfrom;
+        dp.to[1]    = rto;
 
         k ^= Zobrist::psq[captured][rfrom] ^ Zobrist::psq[captured][rto];
         st->nonPawnKey[us] ^= Zobrist::psq[captured][rfrom] ^ Zobrist::psq[captured][rto];
@@ -929,7 +918,7 @@ void Position::do_move(
                 assert(piece_on(capsq) == make_piece(them, PAWN));
 
                 // Update board and piece lists in ep case, normal captures are updated later
-                remove_piece(capsq, &dts);
+                remove_piece(capsq);
             }
 
             st->pawnKey ^= Zobrist::psq[captured][capsq];
@@ -943,8 +932,10 @@ void Position::do_move(
                 st->minorPieceKey ^= Zobrist::psq[captured][capsq];
         }
 
-        dp.remove_pc = captured;
-        dp.remove_sq = capsq;
+        dp.piece[1] = captured;
+        dp.from[1]  = capsq;
+        dp.to[1]    = SQ_NONE;
+        dp.count    = 2;
 
         k ^= Zobrist::psq[captured][capsq];
         st->materialKey ^=
@@ -953,11 +944,16 @@ void Position::do_move(
         // Reset rule 50 counter
         st->rule50 = 0;
     }
-    else
-        dp.remove_sq = SQ_NONE;
 
     // Update hash key
     k ^= Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
+
+    if (m.type_of() != CASTLING)
+    {
+        dp.piece[0] = pc;
+        dp.from[0]  = from;
+        dp.to[0]    = to;
+    }
 
     // Reset en passant square
     if (st->epSquare != SQ_NONE)
@@ -974,42 +970,13 @@ void Position::do_move(
     // If the moving piece is a pawn do some special extra work
     if (type_of(pc) == PAWN)
     {
-        // Check if the en passant square needs to be set. Accurate e.p. info is needed
-        // for correct zobrist key generation and 3-fold checking.
-        if ((int(to) ^ int(from)) == 16)
-        {
-            Square   epSquare = to - pawn_push(us);
-            Bitboard pawns    = attacks_bb(PAWN, epSquare, us) & pieces(them, PAWN);
-
-            // If there are no pawns attacking the ep square, ep is not possible.
-            if (pawns)
-            {
-                Square   ksq         = square<KING>(them);
-                Bitboard notBlockers = ~st->previous->blockersForKing[them];
-                bool     noDiscovery = (from & notBlockers) || file_of(from) == file_of(ksq);
-
-                // If the pawn gives discovered check, ep is never legal. Else, if at least one
-                // pawn was not a blocker for the enemy king or lies on the same line as the
-                // enemy king and en passant square, a legal capture exists.
-                if (noDiscovery && (pawns & (notBlockers | line_bb(epSquare, ksq))))
-                {
-                    st->epSquare = epSquare;
-                    k ^= Zobrist::enpassant[file_of(epSquare)];
-                }
-            }
-        }
-
-        else if (m.type_of() == PROMOTION)
+        if (m.type_of() == PROMOTION)
         {
             PieceType pt        = m.promotion_type();
             Piece     promotion = make_piece(us, pt);
 
             assert(relative_rank(us, to) == RANK_8);
             assert(pt >= KNIGHT && pt <= QUEEN);
-
-            dp.add_pc = promotion;
-            dp.add_sq = to;
-            dp.to     = SQ_NONE;
 
             // Update hash keys
             // Zobrist::psq[pc][to] is zero, so we don't need to clear it
@@ -1023,6 +990,13 @@ void Position::do_move(
 
             // Update material
             st->nonPawnMaterial[us] += PieceValue[promotion];
+
+            // The pawn is removed, the promoted piece is added
+            dp.to[0]           = SQ_NONE;
+            dp.piece[dp.count] = promotion;
+            dp.from[dp.count]  = SQ_NONE;
+            dp.to[dp.count]    = to;
+            dp.count++;
         }
 
         // Update pawn hash key
@@ -1040,18 +1014,6 @@ void Position::do_move(
             st->minorPieceKey ^= Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
     }
 
-    // Update the key with the final value
-    st->key = k;
-
-    if (history)
-    {
-        prefetch(&history->pawn_entry(*this)[pc][to]);
-        prefetch(&history->pawn_correction_entry(*this));
-        prefetch(&history->minor_piece_correction_entry(*this));
-        prefetch(&history->nonpawn_correction_entry<WHITE>(*this));
-        prefetch(&history->nonpawn_correction_entry<BLACK>(*this));
-    }
-
     // Move the piece. The tricky Chess960 castling is handled earlier
     if (m.type_of() != CASTLING)
     {
@@ -1059,28 +1021,59 @@ void Position::do_move(
 
         if (captured && m.type_of() != EN_PASSANT)
         {
-            remove_piece(from, &dts);
-            swap_piece(to, toPc, &dts);
+            remove_piece(from);
+            swap_piece(to, toPc);
         }
         else if (pc == toPc)
-            move_piece(from, to, &dts);
+            move_piece(from, to);
         else
         {
-            remove_piece(from, &dts);
-            put_piece(toPc, to, &dts);
+            remove_piece(from);
+            put_piece(toPc, to);
         }
+    }
+
+    // Finally, move the duck
+    assert(m.duck_sq() != st->duckSquare);
+    assert(!((pieces(WHITE) | pieces(BLACK)) & m.duck_sq()));
+
+    if (st->duckSquare != SQ_NONE)
+        k ^= Zobrist::duck[st->duckSquare];
+    place_duck(m.duck_sq());
+    k ^= Zobrist::duck[m.duck_sq()];
+
+    // Set the en passant square if the moving pawn made a double step, an enemy
+    // pawn can capture en passant and the duck does not block the capture. As
+    // there are no pins in duck chess, the capture is then always legal.
+    if (type_of(pc) == PAWN && (int(to) ^ int(from)) == 16)
+    {
+        Square epSquare = to - pawn_push(us);
+
+        if ((attacks_bb(PAWN, epSquare, us) & pieces(them, PAWN)) && empty(epSquare))
+        {
+            st->epSquare = epSquare;
+            k ^= Zobrist::enpassant[file_of(epSquare)];
+        }
+    }
+
+    // Update the key with the final value
+    st->key = k;
+
+    if (history)
+    {
+        prefetch(&history->pawn_correction_entry(*this));
+        prefetch(&history->minor_piece_correction_entry(*this));
+        prefetch(&history->nonpawn_correction_entry<WHITE>(*this));
+        prefetch(&history->nonpawn_correction_entry<BLACK>(*this));
     }
 
     // Set capture piece
     st->capturedPiece = captured;
 
-    // Calculate checkers bitboard (if move gives check)
-    st->checkersBB = givesCheck ? attackers_to(square<KING>(them)) & pieces(us) : 0;
-
     sideToMove = ~sideToMove;
 
-    // Update king attacks used for fast check detection
-    set_extra_bitboards();
+    // Threats are computed lazily
+    st->threats[ALL_PIECES] = 0;
 
     st->piecePlacement = pack_pieces(board);
 
@@ -1095,9 +1088,10 @@ void Position::do_move(
         for (int i = 4; i <= end; i += 2)
         {
             stp = stp->previous->previous;
-            // The piecePlacement, in addition to the Zobrist key, provides accurate
-            // repetition detection.
-            if (stp->key == st->key && stp->piecePlacement == st->piecePlacement)
+            // The piecePlacement and duck square, in addition to the Zobrist key,
+            // provide accurate repetition detection.
+            if (stp->key == st->key && stp->duckSquare == st->duckSquare
+                && stp->piecePlacement == st->piecePlacement)
             {
                 st->repetition = stp->repetition ? -i : i;
                 break;
@@ -1106,14 +1100,6 @@ void Position::do_move(
     }
 
     assert(pos_is_ok());
-
-    dpps.after[WHITE] = pieces(WHITE, PAWN);
-    dpps.after[BLACK] = pieces(BLACK, PAWN);
-
-    assert(dp.pc != NO_PIECE);
-    assert(!(bool(captured) || m.type_of() == CASTLING) ^ (dp.remove_sq != SQ_NONE));
-    assert(dp.from != SQ_NONE);
-    assert(!(dp.add_sq != SQ_NONE) ^ (m.type_of() == PROMOTION || m.type_of() == CASTLING));
 }
 
 
@@ -1130,8 +1116,10 @@ void Position::undo_move(Move m) {
     Square to   = m.to_sq();
     Piece  pc   = piece_on(to);
 
+    // Put the duck back first, as it might occupy a square involved in the move
+    place_duck(st->previous->duckSquare);
+
     assert(empty(from) || m.type_of() == CASTLING);
-    assert(type_of(st->capturedPiece) != KING);
 
     if (m.type_of() == PROMOTION)
     {
@@ -1178,152 +1166,20 @@ void Position::undo_move(Move m) {
     assert(pos_is_ok());
 }
 
-inline void add_dirty_threat(DirtyThreats* const dts,
-                             bool                putPiece,
-                             Piece               pc,
-                             Piece               threatened,
-                             Square              s,
-                             Square              threatenedSq) {
-    dts->list.push_back({pc, threatened, s, threatenedSq, putPiece});
+
+// Key of the position without the duck. Positions differing only by the
+// duck square (e.g. siblings with the same piece move) share this key.
+Key Position::duck_free_key() const {
+    return st->duckSquare == SQ_NONE ? st->key : st->key ^ Zobrist::duck[st->duckSquare];
 }
 
-#ifdef USE_AVX512ICL
-// Given a DirtyThreat template and bit offsets to insert the piece type and square, write the threats
-// present at the given bitboard.
-template<int SqShift, int PcShift>
-void write_multiple_dirties(const Position& p,
-                            Bitboard        mask,
-                            DirtyThreat     dt_template,
-                            DirtyThreats*   dts) {
-    static_assert(sizeof(DirtyThreat) == 4);
-
-    const __m512i board    = _mm512_loadu_si512(p.piece_array().data());
-    const int     dt_count = popcount(mask);
-    assert(dt_count <= 16);
-
-    const __m512i template_v = _mm512_set1_epi32(dt_template.raw());
-    auto*         write      = dts->list.make_space(dt_count);
-
-    // Extract the list of squares and upconvert to 32 bits. There are never more than 16
-    // incoming threats so this is sufficient.
-    __m512i threat_squares = _mm512_maskz_compress_epi8(mask, AllSquares);
-    threat_squares         = _mm512_cvtepi8_epi32(_mm512_castsi512_si128(threat_squares));
-
-    __m512i threat_pieces =
-      _mm512_maskz_permutexvar_epi8(0x1111111111111111ULL, threat_squares, board);
-
-    // Shift the piece and square into place
-    threat_squares = _mm512_slli_epi32(threat_squares, SqShift);
-    threat_pieces  = _mm512_slli_epi32(threat_pieces, PcShift);
-
-    const __m512i dirties =
-      _mm512_ternarylogic_epi32(template_v, threat_squares, threat_pieces, 254 /* A | B | C */);
-    _mm512_storeu_si512(write, dirties);
-}
-#endif
-
-constexpr bool can_slider_threat(Piece pc, Piece slider) {
-    return type_of(pc) != QUEEN || type_of(slider) == QUEEN;
+// Duck-free key of the position after the given move
+Key Position::duck_free_key_after(Move m) const {
+    return prefetch_key(m) ^ Zobrist::duck[m.duck_sq()];
 }
 
-template<bool ComputeRay>
-void Position::update_piece_threats(Piece               pc,
-                                    bool                putPiece,
-                                    Square              s,
-                                    DirtyThreats* const dts,
-                                    // Silence spurious warning on GCC 10
-                                    [[maybe_unused]] Bitboard noRaysContaining) const {
-    const Bitboard occupied         = pieces();
-    const auto [bAttacks, rAttacks] = both_attacks_bb(s, occupied);
-    const Bitboard  sliderAttacks   = bAttacks | rAttacks;
-    const Bitboard  occupiedNoK     = occupied ^ pieces(KING);
-    const PieceType pt              = type_of(pc);
-    const Bitboard  sliders = (pieces(BISHOP, QUEEN) & bAttacks) | (pieces(ROOK, QUEEN) & rAttacks);
-
-    auto process_sliders = [&](bool addDirectAttacks) {
-        Bitboard b = sliders;
-        while (b)
-        {
-            Square sliderSq = pop_lsb(b);
-            Piece  slider   = piece_on(sliderSq);
-
-            const Bitboard ray        = ray_pass_bb(sliderSq, s);
-            const Bitboard discovered = ray & sliderAttacks & occupiedNoK;
-
-            assert(!more_than_one(discovered));
-            if (discovered && (ray & noRaysContaining) != noRaysContaining)
-            {
-                const Square threatenedSq = lsb(discovered);
-                const Piece  threatenedPc = piece_on(threatenedSq);
-                if (can_slider_threat(threatenedPc, slider))
-                    add_dirty_threat(dts, !putPiece, slider, threatenedPc, sliderSq, threatenedSq);
-            }
-
-            if (addDirectAttacks && can_slider_threat(pc, slider))
-                add_dirty_threat(dts, putPiece, slider, pc, sliderSq, s);
-        }
-    };
-
-    // Kings emit no direct threats
-    if (pt == KING)
-    {
-        if constexpr (ComputeRay)
-            process_sliders(false);
-        return;
-    }
-
-    const Bitboard threatTargets = pt == PAWN                 ? pieces(KNIGHT, ROOK)
-                                 : pt == BISHOP || pt == ROOK ? pieces(PAWN, KNIGHT, BISHOP, ROOK)
-                                                              : occupiedNoK;
-    Bitboard       threatened    = (pt == BISHOP  ? bAttacks
-                                    : pt == ROOK  ? rAttacks
-                                    : pt == QUEEN ? sliderAttacks
-                                    : pt == PAWN  ? PseudoAttacks[color_of(pc)][s]
-                                                  : PseudoAttacks[pt][s])
-                        & threatTargets;
-    Bitboard incomingThreats = PseudoAttacks[KNIGHT][s] & pieces(KNIGHT);
-
-    if (pt == KNIGHT || pt == ROOK)
-        incomingThreats |= (attacks_bb(PAWN, s, WHITE) & pieces(BLACK, PAWN))
-                         | (attacks_bb(PAWN, s, BLACK) & pieces(WHITE, PAWN));
-
-#ifdef USE_AVX512ICL
-    write_multiple_dirties<DirtyThreat::ThreatenedSqOffset, DirtyThreat::ThreatenedPcOffset>(
-      *this, threatened, {pc, NO_PIECE, s, Square(0), putPiece}, dts);
-
-    const Bitboard directSliders = pt == QUEEN ? sliders & pieces(QUEEN) : sliders;
-    write_multiple_dirties<DirtyThreat::PcSqOffset, DirtyThreat::PcOffset>(
-      *this, directSliders | incomingThreats, {NO_PIECE, pc, Square(0), s, putPiece}, dts);
-
-    // For ICL, direct threats were written above
-    if constexpr (ComputeRay)
-        process_sliders(false);
-#else
-    while (threatened)
-    {
-        Square threatenedSq = pop_lsb(threatened);
-        Piece  threatenedPc = piece_on(threatenedSq);
-        assert(threatenedSq != s);
-        assert(threatenedPc != NO_PIECE);
-
-        add_dirty_threat(dts, putPiece, pc, threatenedPc, s, threatenedSq);
-    }
-
-    if constexpr (ComputeRay)
-        process_sliders(true);
-    else
-        incomingThreats |= pt == QUEEN ? sliders & pieces(QUEEN) : sliders;
-
-    while (incomingThreats)
-    {
-        Square srcSq = pop_lsb(incomingThreats);
-        Piece  srcPc = piece_on(srcSq);
-        assert(srcSq != s);
-        assert(srcPc != NO_PIECE);
-
-        add_dirty_threat(dts, putPiece, srcPc, pc, srcSq, s);
-    }
-#endif
+Key Position::duck_free_key_of(Key prefetchKey, Move m) {
+    return prefetchKey ^ Zobrist::duck[m.duck_sq()];
 }
 
 Key Position::prefetch_key(Move m) const {
@@ -1331,9 +1187,39 @@ Key Position::prefetch_key(Move m) const {
     Square to       = m.to_sq();
     Piece  pc       = piece_on(from);
     Piece  captured = piece_on(to);
-    Key    k        = st->key ^ Zobrist::side;
+    Key    k        = st->key ^ Zobrist::side ^ Zobrist::duck[m.duck_sq()];
 
-    k ^= Zobrist::psq[captured][to] ^ Zobrist::psq[pc][to] ^ Zobrist::psq[pc][from];
+    if (st->duckSquare != SQ_NONE)
+        k ^= Zobrist::duck[st->duckSquare];
+
+    if (m.type_of() == CASTLING)
+    {
+        // The rook on 'to' is ours. King and rook move to their castling squares.
+        const bool   kingSide = to > from;
+        const Square kto      = relative_square(sideToMove, kingSide ? SQ_G1 : SQ_C1);
+        const Square rto      = relative_square(sideToMove, kingSide ? SQ_F1 : SQ_D1);
+        k ^= Zobrist::psq[pc][from] ^ Zobrist::psq[pc][kto] ^ Zobrist::psq[captured][to]
+           ^ Zobrist::psq[captured][rto];
+        captured = NO_PIECE;
+    }
+    else
+        k ^= Zobrist::psq[captured][to] ^ Zobrist::psq[pc][to] ^ Zobrist::psq[pc][from];
+
+    if (st->epSquare != SQ_NONE)
+        k ^= Zobrist::enpassant[file_of(st->epSquare)];
+
+    if (st->castlingRights && (castlingRightsMask[from] | castlingRightsMask[to]))
+        k ^= Zobrist::castling[st->castlingRights]
+           ^ Zobrist::castling[st->castlingRights
+                               & ~(castlingRightsMask[from] | castlingRightsMask[to])];
+
+    if (type_of(pc) == PAWN && (int(to) ^ int(from)) == 16)
+    {
+        const Square epSquare = to - pawn_push(sideToMove);
+        if ((attacks_bb(PAWN, epSquare, sideToMove) & pieces(~sideToMove, PAWN))
+            && m.duck_sq() != epSquare)
+            k ^= Zobrist::enpassant[file_of(epSquare)];
+    }
 
     if (captured || type_of(pc) == PAWN)
         return k;
@@ -1344,50 +1230,35 @@ Key Position::prefetch_key(Move m) const {
 // Helper used to do/undo a castling move. This is a bit
 // tricky in Chess960 where from/to squares can overlap.
 template<bool Do>
-void Position::do_castling(Color                              us,
-                           Square                             from,
-                           Square&                            to,
-                           Square&                            rfrom,
-                           Square&                            rto,
-                           DirtyThreats* const                dts,
-                           [[maybe_unused]] DirtyPiece* const dp) {
+void Position::do_castling(Color us, Square from, Square& to, Square& rfrom, Square& rto) {
 
     bool kingSide = to > from;
     rfrom         = to;  // Castling is encoded as "king captures friendly rook"
     rto           = relative_square(us, kingSide ? SQ_F1 : SQ_D1);
     to            = relative_square(us, kingSide ? SQ_G1 : SQ_C1);
 
-    assert(!Do || dp);
-
-    if constexpr (Do)
-    {
-        dp->to        = to;
-        dp->remove_pc = dp->add_pc = make_piece(us, ROOK);
-        dp->remove_sq              = rfrom;
-        dp->add_sq                 = rto;
-    }
-
     // Remove both pieces first since squares could overlap in Chess960
-    remove_piece(Do ? from : to, dts);
-    remove_piece(Do ? rfrom : rto, dts);
-    put_piece(make_piece(us, KING), Do ? to : from, dts);
-    put_piece(make_piece(us, ROOK), Do ? rto : rfrom, dts);
+    remove_piece(Do ? from : to);
+    remove_piece(Do ? rfrom : rto);
+    put_piece(make_piece(us, KING), Do ? to : from);
+    put_piece(make_piece(us, ROOK), Do ? rto : rfrom);
 }
 
 
-// Used to do a "null move": it flips
-// the side to move without executing any move on the board.
+// Used to do a "null move": it flips the side to move without executing any
+// move on the board. The duck stays where it is.
 void Position::do_null_move(StateInfo& newSt) {
 
-    assert(!checkers());
     assert(&newSt != st);
 
     // Remaining fields are recomputed, invalidated or overwritten below.
-    std::memcpy(&newSt, st, offsetof(StateInfo, blockersForKing));
-    newSt.piecePlacement = st->piecePlacement;
+    std::memcpy(&newSt, st, sizeof(StateInfo));
 
     newSt.previous = st;
     st             = &newSt;
+
+    // The accumulator (copied above) stays valid, nothing changes
+    st->dirty.count = 0;
 
     if (st->epSquare != SQ_NONE)
     {
@@ -1403,7 +1274,7 @@ void Position::do_null_move(StateInfo& newSt) {
 
     sideToMove = ~sideToMove;
 
-    set_extra_bitboards();
+    st->threats[ALL_PIECES] = 0;
 
     st->repetition = 0;
 
@@ -1414,8 +1285,6 @@ void Position::do_null_move(StateInfo& newSt) {
 // Must be used to undo a "null move"
 void Position::undo_null_move() {
 
-    assert(!checkers());
-
     st         = st->previous;
     sideToMove = ~sideToMove;
 }
@@ -1423,7 +1292,8 @@ void Position::undo_null_move() {
 
 // Tests if the SEE (Static Exchange Evaluation)
 // value of the move is greater or equal to the given threshold. We'll use an
-// algorithm similar to alpha-beta pruning with a null window.
+// algorithm similar to alpha-beta pruning with a null window. The duck is
+// assumed to stay on the square it is placed on by the move.
 bool Position::see_ge(Move m, int threshold) const {
 
     assert(m.is_ok());
@@ -1445,7 +1315,8 @@ bool Position::see_ge(Move m, int threshold) const {
         return true;
 
     assert(color_of(piece_on(from)) == sideToMove);
-    Bitboard occupied  = pieces() ^ from ^ to;  // xoring to is important for pinned piece logic
+    // xoring to is important for the x-ray logic of the capture square
+    Bitboard occupied  = ((pieces() ^ duck()) ^ from ^ to) | m.duck_sq();
     Color    stm       = sideToMove;
     Bitboard attackers = attackers_to(to, occupied);
     Bitboard stmAttackers, bb;
@@ -1459,16 +1330,6 @@ bool Position::see_ge(Move m, int threshold) const {
         // If stm has no more attackers then give up: stm loses
         if (!(stmAttackers = attackers & pieces(stm)))
             break;
-
-        // Don't allow pinned pieces to attack as long as there are
-        // pinners on their original square.
-        if (pinners(~stm) & occupied)
-        {
-            stmAttackers &= ~blockers_for_king(stm);
-
-            if (!stmAttackers)
-                break;
-        }
 
         res ^= 1;
 
@@ -1533,7 +1394,7 @@ bool Position::see_ge(Move m, int threshold) const {
 // or by repetition. It does not detect stalemates.
 bool Position::is_draw(int ply) const {
 
-    if (st->rule50 > 99 && (!checkers() || MoveList<ALL>(*this).size()))
+    if (st->rule50 > 99)
         return true;
 
     return is_repetition(ply);
@@ -1555,55 +1416,6 @@ bool Position::has_repeated() const {
             return true;
 
         stc = stc->previous;
-    }
-    return false;
-}
-
-
-// Tests if the position has a move which draws by repetition.
-// This function accurately matches the outcome of is_draw() over all legal moves.
-bool Position::upcoming_repetition(int ply) const {
-
-    int end = std::min(st->rule50, st->pliesFromNull);
-
-    if (end < 3)
-        return false;
-
-    Key        originalKey = st->key;
-    StateInfo* stp         = st->previous;
-    Key        other       = originalKey ^ stp->key ^ Zobrist::side;
-
-    for (int i = 3; i <= end; i += 2)
-    {
-        stp = stp->previous;
-        other ^= stp->key ^ stp->previous->key ^ Zobrist::side;
-        stp = stp->previous;
-
-        if (other != 0)
-            continue;
-
-        Key moveKey = originalKey ^ stp->key;
-
-        if (int j = H1(moveKey); cuckoo[j] == moveKey || (j = H2(moveKey), cuckoo[j] == moveKey))
-        {
-            Move   move = cuckooMove[j];
-            Square s1   = move.from_sq();
-            Square s2   = move.to_sq();
-
-            if (!((between_bb(s1, s2) ^ s2) & pieces()))
-            {
-                auto b = st->piecePlacement;
-                swap_nibble(b, s1, s2);
-
-                if (b == stp->piecePlacement)
-                {
-                    // For nodes before or at the root, check that the move is a
-                    // repetition rather than a move to the current position.
-                    if (ply > i || stp->repetition)
-                        return true;
-                }
-            }
-        }
     }
     return false;
 }
@@ -1652,36 +1464,31 @@ bool Position::material_key_is_ok() const { return compute_material_key() == st-
 // This is meant to be helpful when debugging.
 bool Position::pos_is_ok() const {
 
-    if ((sideToMove != WHITE && sideToMove != BLACK) || piece_on(square<KING>(WHITE)) != W_KING
-        || piece_on(square<KING>(BLACK)) != B_KING
+    if ((sideToMove != WHITE && sideToMove != BLACK)
         || (ep_square() != SQ_NONE && relative_rank(sideToMove, ep_square()) != RANK_6))
         assert(0 && "pos_is_ok: Default");
 
-    if (count<KING>(WHITE) != 1 || count<KING>(BLACK) != 1
-        || attackers_to(square<KING>(~sideToMove)) & pieces(sideToMove))
+    // A side may have lost its king (game over)
+    if (count<KING>(WHITE) > 1 || count<KING>(BLACK) > 1 || !pieces(KING))
         assert(0 && "pos_is_ok: Kings");
 
     if ((pieces(PAWN) & (Rank1BB | Rank8BB)) || count<PAWN>(WHITE) > 8 || count<PAWN>(BLACK) > 8)
         assert(0 && "pos_is_ok: Pawns");
 
+    if (duck_square() != SQ_NONE
+        && ((pieces(WHITE) | pieces(BLACK)) & duck_square() || !(pieces() & duck_square())))
+        assert(0 && "pos_is_ok: Duck");
 
     if (ep_square() != SQ_NONE)
     {
-        Square ksq = square<KING>(sideToMove);
-
         Bitboard captured = (ep_square() + pawn_push(~sideToMove)) & pieces(~sideToMove, PAWN);
         Bitboard pawns    = attacks_bb(PAWN, ep_square(), ~sideToMove) & pieces(sideToMove, PAWN);
-        Bitboard potentialCheckers = pieces(~sideToMove) ^ captured;
 
-        if (!captured || !pawns
-            || ((attackers_to(ksq, pieces() ^ captured ^ ep_square() ^ lsb(pawns))
-                 & potentialCheckers)
-                && (attackers_to(ksq, pieces() ^ captured ^ ep_square() ^ msb(pawns))
-                    & potentialCheckers)))
+        if (!captured || !pawns || !empty(ep_square()))
             assert(0 && "pos_is_ok: En passant square");
     }
 
-    if ((pieces(WHITE) & pieces(BLACK)) || (pieces(WHITE) | pieces(BLACK)) != pieces()
+    if ((pieces(WHITE) & pieces(BLACK)) || (pieces(WHITE) | pieces(BLACK) | duck()) != pieces()
         || popcount(pieces(WHITE)) > 16 || popcount(pieces(BLACK)) > 16)
         assert(0 && "pos_is_ok: Bitboards");
 

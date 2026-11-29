@@ -17,7 +17,7 @@ echo "reprosearch testing started"
 # the same node count for each iteration.
 cat << EOF > repeat.exp
  set timeout 10
- spawn ./stockfish
+ spawn ./duckfish
  lassign \$argv nodes
 
  send "uci\n"
@@ -28,7 +28,7 @@ cat << EOF > repeat.exp
  send "go nodes \$nodes\n"
  expect "bestmove"
 
- send "position startpos moves e2e4 e7e6\n"
+ send "position startpos moves e2e4,e4e6 d7d5,d5d4\n"
  send "go nodes \$nodes\n"
  expect "bestmove"
 
@@ -37,7 +37,7 @@ cat << EOF > repeat.exp
  send "go nodes \$nodes\n"
  expect "bestmove"
 
- send "position startpos moves e2e4 e7e6\n"
+ send "position startpos moves e2e4,e4e6 d7d5,d5d4\n"
  send "go nodes \$nodes\n"
  expect "bestmove"
 

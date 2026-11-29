@@ -33,11 +33,9 @@
 
 #include "history.h"
 #include "misc.h"
-#include "nnue/nnue_accumulator.h"
 #include "numa.h"
 #include "position.h"
 #include "score.h"
-#include "syzygy/tbprobe.h"
 #include "timeman.h"
 #include "types.h"
 
@@ -52,11 +50,8 @@ enum NodeType {
 
 class TranspositionTable;
 class ThreadPool;
+class Engine;
 class OptionsMap;
-
-namespace Eval::NNUE {
-class Network;
-}
 
 namespace Search {
 
@@ -123,13 +118,14 @@ struct Stack {
     Value                       staticEval;
     int                         statScore;
     int                         moveCount;
-    bool                        inCheck;
     bool                        ttPv;
     bool                        ttHit;
     bool                        followPV;
     int                         cutoffCnt;
     int                         reduction;
     int                         priorNMPFailHigh;
+    Square                      duckKiller;
+    Move                        reply;  // Best move or TT move found at this node
 };
 
 
@@ -161,8 +157,7 @@ struct RootMove {
     bool        inexactUpper     = false;  // one-sided bound here. See also `enum Bound` in types.h
     bool        previousScoreExact = false;
     int         selDepth           = 0;
-    int         tbRank             = 0;
-    Value       tbScore;
+    int         tbRank             = 0;  // Unused in duck chess (always zero)
     RootPVMoves pv, previousPV;
 };
 
@@ -193,22 +188,19 @@ struct LimitsType {
 // The UCI stores the uci options, thread pool, and transposition table.
 // This struct is used to easily forward data to the Search::Worker class.
 struct SharedState {
-    SharedState(const OptionsMap&                                        optionsMap,
-                ThreadPool&                                              threadPool,
-                TranspositionTable&                                      transpositionTable,
-                std::map<NumaIndex, SharedHistories>&                    sharedHists,
-                const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& net) :
+    SharedState(const OptionsMap&                     optionsMap,
+                ThreadPool&                           threadPool,
+                TranspositionTable&                   transpositionTable,
+                std::map<NumaIndex, SharedHistories>& sharedHists) :
         options(optionsMap),
         threads(threadPool),
         tt(transpositionTable),
-        sharedHistories(sharedHists),
-        network(net) {}
+        sharedHistories(sharedHists) {}
 
-    const OptionsMap&                                        options;
-    ThreadPool&                                              threads;
-    TranspositionTable&                                      tt;
-    std::map<NumaIndex, SharedHistories>&                    sharedHistories;
-    const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& network;
+    const OptionsMap&                     options;
+    ThreadPool&                           threads;
+    TranspositionTable&                   tt;
+    std::map<NumaIndex, SharedHistories>& sharedHistories;
 };
 
 class Worker;
@@ -226,7 +218,6 @@ struct InfoFull: InfoShort {
     usize            timeMs;
     usize            nodes;
     usize            nps;
-    usize            tbHits;
     std::string_view pv;
     int              hashfull;
 };
@@ -325,28 +316,42 @@ class Worker {
 
     bool is_mainthread() const { return threadIdx == 0; }
 
-    void ensure_network_replicated();
-
     // Public because they need to be updatable by the stats
     ButterflyHistory mainHistory;
     LowPlyHistory    lowPlyHistory;
 
-    CapturePieceToHistory           captureHistory;
+    CapturePieceToHistory captureHistory;
+    DuckHistory           duckHistory;
+    DuckSquareHistory     duckSquareHistory;
+
+    // Best moves indexed by the key of the position without the duck, used as
+    // a move hint for positions which differ only by the duck square. If the
+    // full move (with its duck square) is legal in such a position, it leads to
+    // exactly the same child position, so the score of the node where it was
+    // the best move is a lower bound for this node as well.
+    struct DuckFreeEntry {
+        u32  key;
+        Move move;
+        i16  value;  // Lower bound, VALUE_NONE if none
+        u8   depth;
+        u8   rule50;  // rule50 bucket, see duck_free_rule50()
+#ifndef NDEBUG
+        Key childKey;
+#endif
+    };
+    static constexpr usize          DuckFreeSize = usize(1) << 18;
+    std::vector<DuckFreeEntry>      duckFreeMoves;
     CorrectionHistory<Continuation> continuationCorrectionHistory;
 
     TTMoveHistory    ttMoveHistory;
     SharedHistories& sharedHistory;
-    ContinuationHistory (&continuationHistory)[2][2];
+    ContinuationHistory (&continuationHistory)[2];
 
    private:
     bool iterative_deepening();
 
-    void do_move(Position&    pos,
-                 const Move   move,
-                 StateInfo&   st,
-                 const bool   givesCheck,
-                 const bool   capture,
-                 Stack* const ss);
+    void
+    do_move(Position& pos, const Move move, StateInfo& st, const bool capture, Stack* const ss);
     void do_null_move(Position& pos, StateInfo& st, Stack* const ss);
     void undo_move(Position& pos, const Move move);
     void undo_null_move(Position& pos);
@@ -362,6 +367,9 @@ class Worker {
 
     int reduction(bool i, Depth d, int mn) const;
 
+    void  index_root_moves();
+    usize root_move_index(Move m) const;
+
     // Pointer to the search manager, only allowed to be called by the main thread
     SearchManager* main_manager() const {
         assert(threadIdx == 0);
@@ -376,16 +384,23 @@ class Worker {
     LimitsType limits;
 
     usize              pvIdx, pvLast;
-    RelaxedAtomic<u64> nodes, tbHits, bestMoveChanges;
+    RelaxedAtomic<u64> nodes, bestMoveChanges;
     int                selDepth, nmpMinPly;
+    int                rootRefut;  // RootRefut, 0 if MultiPV > 1
 
     Value optimism[COLOR_NB];
 
     Position  rootPos;
     StateInfo rootState;
     RootMoves rootMoves;
-    Depth     rootDepth;
-    bool      seekMate = false;
+    // Index of the root moves: rootPieceMoveSlot[piece move] is 1 + the slot of
+    // the piece move, rootSlotIndex[slot][duck square] is 1 + the index of the
+    // move in rootMoves (0: none)
+    std::vector<u16>                        rootPieceMoveSlot;
+    std::vector<std::array<u16, SQUARE_NB>> rootSlotIndex;
+    std::vector<u16>                        rootSlotPieceMoves;
+    Depth                                   rootDepth;
+    bool                                    seekMate = false;
 
     PVMoves lastIterationIdxPV;
 
@@ -395,18 +410,12 @@ class Worker {
     // The main thread has a SearchManager, the others have a nullptr
     std::unique_ptr<SearchManager> manager;
 
-    Tablebases::Config tbConfig;
-
-    const OptionsMap&                                        options;
-    ThreadPool&                                              threads;
-    TranspositionTable&                                      tt;
-    const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& network;
-
-    // Used by NNUE
-    Eval::NNUE::AccumulatorStack  accumulatorStack;
-    Eval::NNUE::AccumulatorCaches refreshTable;
+    const OptionsMap&   options;
+    ThreadPool&         threads;
+    TranspositionTable& tt;
 
     friend class Stockfish::ThreadPool;
+    friend class Stockfish::Engine;
     friend class SearchManager;
 };
 

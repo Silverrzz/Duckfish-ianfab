@@ -21,24 +21,18 @@
 #include <utility>
 
 #include "attacks.h"
+#include "duckorder.h"
 #include "misc.h"
 #include "tune.h"
 #include "uci.h"
 
 using namespace Stockfish;
 
-#ifdef UNIVERSAL_BINARY
-namespace Stockfish {
-
-int main(int argc, char* argv[]);  // silence 'no previous declaration'
-
-__attribute__((used)) // keep main alive
-#endif
-
 int main(int argc, char* argv[]) {
     std::cout << engine_info() << std::endl;
 
     Attacks::init();
+    DuckOrder::init();
 
     auto cli = CommandLine(argc, argv);
     auto uci = std::make_unique<UCIEngine>(std::move(cli));
@@ -49,11 +43,3 @@ int main(int argc, char* argv[]) {
 
     return 0;
 }
-
-#ifdef UNIVERSAL_BINARY
-}  // namespace Stockfish
-
-    #ifdef UNIVERSAL_NEEDS_MAIN_SHIM
-int main(int argc, char* argv[]) { return Stockfish::main(argc, argv); }
-    #endif
-#endif

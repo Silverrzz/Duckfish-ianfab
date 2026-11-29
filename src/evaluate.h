@@ -16,6 +16,7 @@
   along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+
 #ifndef EVALUATE_H_INCLUDED
 #define EVALUATE_H_INCLUDED
 
@@ -29,25 +30,17 @@ class Position;
 
 namespace Eval {
 
-// The default net name MUST follow the format nn-[SHA256 first 12 digits].nnue
-// for the build process (profile-build and fishtest) to work. Do not change the
-// name of the macro or the location where this macro is defined, as it is used
-// in the Makefile/Fishtest.
-#define EvalFileDefaultName "nn-bddd9d57eb87.nnue"
+// Duck chess evaluation (NNUE or hand-crafted), from the point of view of the
+// side to move. The position must not be a terminal one (both kings must be on
+// the board).
+Value evaluate(const Position& pos, int optimism);
 
-namespace NNUE {
-class Network;
-struct AccumulatorCaches;
-class AccumulatorStack;
-}
+// The hand-crafted evaluation alone, without optimism and rule50 damping
+Value evaluate_hce(const Position& pos);
 
-std::string trace(Position& pos, const Eval::NNUE::Network& network);
+// Returns a string with the details of the evaluation (white's point of view)
+std::string trace(const Position& pos);
 
-Value evaluate(const NNUE::Network&           network,
-               const Position&                pos,
-               Eval::NNUE::AccumulatorStack&  accumulators,
-               Eval::NNUE::AccumulatorCaches& caches,
-               int                            optimism);
 }  // namespace Eval
 
 }  // namespace Stockfish
