@@ -60,12 +60,6 @@ constexpr int RawWeights[FEATURE_NB] = {224, 10,  18,   -339, 4,    378, 661,  3
 // Weights of the features in duck history units
 i16 Weights[FEATURE_NB] = {};
 
-// Adds w to the entries of tbl on the squares of b
-inline void add_bb(i16* tbl, Bitboard b, int w) {
-    while (b)
-        tbl[pop_lsb(b)] += i16(w);
-}
-
 // Sum of weighted bitboards and tables, kept in registers if possible
 struct Accumulator {
 #if defined(USE_AVX2)
@@ -120,7 +114,10 @@ struct Accumulator {
         for (int i = 0; i < SQUARE_NB; ++i)
             v[i] += t[i];
     }
-    void add(Bitboard b, int w) { add_bb(v, b, w); }
+    void add(Bitboard b, int w) {
+        while (b)
+            v[pop_lsb(b)] += i16(w);
+    }
     void store(i16* t) const {
         for (int i = 0; i < SQUARE_NB; ++i)
             t[i] = v[i];

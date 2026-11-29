@@ -1257,7 +1257,7 @@ Value Search::Worker::search(
 
 
     MovePicker mp(pos, ttData.move ? ttData.move : hintMove, depth, &mainHistory, &lowPlyHistory,
-                  &captureHistory, contHist, &sharedHistory, &duckHistory, ss->ply);
+                  &captureHistory, contHist, &duckHistory, ss->ply);
     mp.set_duck_square_history(&duckSquareHistory);
     if (ttData.move)
         mp.set_second_move(hintMove);
@@ -2109,7 +2109,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     // to search the moves. We presently use two stages of move generator in
     // quiescence search: captures (and queen promotions) only.
     MovePicker mp(pos, ttData.move, inHardThreat ? 1 : DEPTH_QS, &mainHistory, &lowPlyHistory,
-                  &captureHistory, contHist, &sharedHistory, &duckHistory, ss->ply);
+                  &captureHistory, contHist, &duckHistory, ss->ply);
     mp.set_duck_square_history(&duckSquareHistory);
 
     // Step 5. Loop through all legal moves until no moves remain

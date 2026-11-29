@@ -169,7 +169,6 @@ class MovePicker {
                const LowPlyHistory*,
                const CapturePieceToHistory*,
                const PieceToHistory**,
-               const SharedHistories*,
                const DuckHistory*,
                int);
     MovePicker(const Position&, Move, int, const CapturePieceToHistory*, const DuckHistory*);
@@ -199,7 +198,6 @@ class MovePicker {
     const LowPlyHistory*         lowPlyHistory;
     const CapturePieceToHistory* captureHistory;
     const PieceToHistory**       continuationHistory;
-    const SharedHistories*       sharedHistory;
     const DuckHistory*           duckHistory;
     Move                         ttMove;
     Move                         secondMove = Move::none();
