@@ -32,8 +32,10 @@
     #include <immintrin.h>
 #endif
 
-#include "bitboard.h"
+#define INCBIN_SILENCE_BITCODE_WARNING
 #include "incbin/incbin.h"
+
+#include "bitboard.h"
 #include "memory.h"
 #include "misc.h"
 #include "position.h"
