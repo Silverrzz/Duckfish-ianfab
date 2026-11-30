@@ -23,7 +23,8 @@ Most of the techniques below deal with one of these three points.
 The first group is, as far as we know, new in Duckfish: these ideas are not
 used in [WakWak](https://github.com/Silverrzz/wakwak) (commit `a5b3ee8`), the
 other strong duck chess engine. The second group shares its idea with WakWak
-or with general engine practice, but Duckfish implements it in its own way.
+or with general engine practice, and Duckfish implements it in its own code.
+Some of these follow WakWak closely, see [Credits](#credits).
 
 | Technique | Area |
 |---|---|
@@ -33,7 +34,6 @@ or with general engine practice, but Duckfish implements it in its own way.
 | Duck killer and previous duck square | move ordering |
 | Hard and soft king threats | search |
 | Quiescence search under king threats | search |
-| Duck squares as an evaluation-time row of the network | evaluation |
 | Winning stalemates in pruning | search |
 
 | Shared idea, own implementation | Area |
@@ -46,6 +46,7 @@ or with general engine practice, but Duckfish implements it in its own way.
 | Limit of duck squares per piece move | pruning |
 | Neutral duck squares | move ordering / pruning |
 | Duck-aware time management | time management |
+| Network architecture (duck and 50-move rows added at evaluation time) | evaluation |
 | Lone king endgames | evaluation |
 
 ## Move generation and representation
@@ -218,7 +219,9 @@ weights (for the duck square, oriented to each perspective, and for a bucket
 of the 50-move counter) to the accumulator when a position is evaluated. A
 duck move therefore costs no accumulator update, although the network still
 sees the duck. This matters because every move in duck chess moves the duck. A
-small head (16 and 32 neurons) produces the output.
+small head (16 and 32 neurons) produces the output. WakWak's network uses the
+same input scheme: duck and 50-move rows added at evaluation time, horizontal
+mirroring and pairwise multiplication.
 
 **Hand-crafted evaluation.** Without a network, a small hand-crafted
 evaluation is used. It counts the attacks of the side to move with the duck as
@@ -234,8 +237,45 @@ only pawns. This idea is adapted from Fairy-Stockfish.
 
 ## Credits
 
-Duckfish is built on Stockfish. Several of the shared ideas above (duck
-histories, duckless hashing, refutation pruning, a duck square limit per piece
-move, neutral duck squares, duck-aware time management) were first described
-by the WakWak developers in their [documentation](https://github.com/Silverrzz/wakwak/tree/master/docs).
-Duckfish implements them in its own code and tunes them on its own evaluation.
+Duckfish is built on Stockfish. Several of the shared ideas above were first
+described by the WakWak developers in their
+[documentation](https://github.com/Silverrzz/wakwak/tree/master/docs).
+Duckfish arrived at the core of some of them independently and refined them
+after reading that documentation; others it took from there. Duckfish
+implements all of them in its own code and tunes them on its own evaluation.
+
+Found independently, refined after reading WakWak's documentation:
+
+* **Duckless hashing.** The duck-free table with its move hint was Duckfish's
+  own. The cutoff with a stored lower bound was added after reading WakWak's
+  description and uses the same conditions (a lower bound only, non-PV nodes,
+  sufficient depth, the stored full move is legal).
+* **Refutation pruning.** Skipping a further duck square of a piece move that
+  does not block the reply which refuted an earlier one was Duckfish's own,
+  with the same blocking squares as in WakWak (the path of the reply's piece
+  move and its duck square). Collecting the refutations of all searched duck
+  squares of a piece move was added after reading WakWak's description. The
+  rule that a new duck square has to block all known refutations, which is
+  also WakWak's rule, came from Duckfish's own search statistics.
+* **Neutral duck squares.** Keeping only one of the squares that take away no
+  move of the opponent (the one with the best history) was part of the duck
+  square dominance from the start. After reading WakWak's description, this
+  was restricted to the same conditions as in WakWak (non-PV nodes, depth 8
+  or less, no decisive bounds), and neutral squares, with the same definition
+  as in WakWak, got an ordering penalty.
+* **Duck-aware time management.** Counting only changes of the piece move as
+  best move changes was Duckfish's own. Counting changes of only the duck
+  square with half weight came after WakWak's duck stability was known.
+
+Taken from WakWak's documentation:
+
+* **The limit of duck squares per piece move.**
+* **The duck square history** indexed by side and duck square alone (the duck
+  history indexed by destination and duck square is Duckfish's own).
+* **The input scheme of the network:** horizontal mirroring, duck and 50-move
+  rows added at evaluation time, pairwise multiplication and a small dense
+  head. Duckfish's first networks had the duck square as an accumulator input.
+
+Duck square dominance, the hint with a replaced duck square, the reply
+fallback from the duck-free table and the 50-move handling of the duck-free
+table are Duckfish's own.
