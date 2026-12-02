@@ -70,6 +70,15 @@ else
 	EXE = duckfish
 endif
 
+OUTPUT_EXE := $(EXE)
+ifeq ($(target_windows),yes)
+override EXE := duckfish.exe
+else ifneq (,$(findstring wasm,$(ARCH)))
+override EXE := duckfish.js
+else
+override EXE := duckfish
+endif
+
 ### Installation dir definitions
 PREFIX = /usr/local
 BINDIR = $(PREFIX)/bin
@@ -1142,6 +1151,11 @@ format:
 ### ==========================================================================
 
 all: $(EXE) .depend
+
+ifneq ($(OUTPUT_EXE),$(EXE))
+all:
+	cp "$(EXE)" "$(OUTPUT_EXE)"
+endif
 
 config-sanity: net
 	@echo ""
